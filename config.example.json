@@ -48,6 +48,9 @@
   "logs": {
     "retentionDays": 0
   },
+  "status": {
+    "saveIntervalSeconds": 60
+  },
   "data": {
     "dir": ""
   },

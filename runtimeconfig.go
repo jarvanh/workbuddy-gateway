@@ -29,10 +29,24 @@ var statusSnapshotWriteMu sync.Mutex
 // 状态快照周期（2026-11-12）。
 // 背景：workbuddy-status.json 原每 3 秒重写一次，rclone/Dropbox 的 VFS 写回
 // 每次都会取消在途上传，导致该文件几乎从未成功上传（实测 40 分钟 1009 次重写、
-// 0 次成功）。20 秒既保证 monitor/通知的实时性，又给上传留出完成窗口。
+// 0 次成功）。周期既保证 monitor/通知的实时性，又给上传留出完成窗口。
 // 注意：不在 writeStatusSnapshot 里做全局节流 —— 那会让测试/关键事件互相
 // 跳过；只降周期，并把每请求的热路径改为等周期落盘。
-const statusSnapshotInterval = 20 * time.Second
+// 2026-11-30：改为可配，默认由 20s 调到 60s —— 该文件占挂载层成功上传的 57%
+// （30 分钟 93/164 次），降频后写入量约降 38%，缓解 Dropbox 写操作限流。
+const statusSnapshotIntervalDefault = 60 * time.Second
+
+// statusSnapshotIntervalNs 保存当前生效周期（纳秒），由 applyRuntimeConfig 按 config.json 的
+// status.saveIntervalSeconds 刷新；0 表示尚未初始化，读取方回落到默认值。
+var statusSnapshotIntervalNs atomic.Int64
+
+// statusSaveInterval 返回当前生效的状态快照落盘周期。
+func statusSaveInterval() time.Duration {
+	if ns := statusSnapshotIntervalNs.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return statusSnapshotIntervalDefault
+}
 
 // 与运行时状态同步更新，不能仅由扫描协程缓存：网页写入后立即撤回旧文件也必须生效。
 var runtimeAppliedHash [32]byte
@@ -425,6 +439,20 @@ func applyRuntimeConfig(c runtimeFileConfig, hot bool, trace string) error {
 		log.Printf("[出站兼容配置] traceId=%s profile=%s 结果=已应用 说明=只影响后续模型请求，正在执行的请求沿用原快照，不修改登录和凭据", trace, profile)
 	}
 	logRetentionDays.Store(int64(c.Logs.RetentionDays))
+
+	// 状态快照落盘周期：默认 60s，可由 status.saveIntervalSeconds 覆盖（5–600）。
+	// 下限 5s —— 低于此值会重现 2026-11-12「3s 重写、0 次上传成功」的上传饥饿。
+	statusInterval := int(statusSnapshotIntervalDefault / time.Second)
+	if n := c.Status.SaveIntervalSeconds; n != nil && *n > 0 {
+		statusInterval = *n
+	}
+	if statusInterval < 5 {
+		statusInterval = 5
+	}
+	if statusInterval > 600 {
+		statusInterval = 600
+	}
+	statusSnapshotIntervalNs.Store(int64(statusInterval) * int64(time.Second))
 	header, idle, retries := upstreamHeaderTimeoutDefault, upstreamIdleTimeoutDefault, upstreamTransientRetriesDefault
 	if n := c.Upstream.HeaderTimeoutSeconds; n > 0 {
 		header = time.Duration(n) * time.Second

@@ -3834,7 +3834,7 @@ func renderAccountTable(accs []accountSnapshot) string {
 	return b.String()
 }
 
-// statusSnapshotLoop serve 后台按 statusSnapshotInterval 刷新状态快照。
+// statusLoop 是 serve 的后台协程，按可配周期刷新状态快照（见 statusSaveInterval）。
 func statusSnapshotLoop() {
 	var lastLogged time.Time
 	var previousStatus string
@@ -3847,11 +3847,11 @@ func statusSnapshotLoop() {
 		}
 		logFrequentTask("status_snapshot", status, detail, started, next, &lastLogged, &previousStatus, err != nil)
 	}
-	write(time.Now().Add(statusSnapshotInterval))
-	ticker := time.NewTicker(statusSnapshotInterval)
-	defer ticker.Stop()
-	for tick := range ticker.C {
-		write(tick.Add(statusSnapshotInterval))
+	// 每轮重新读取周期：config.json 热加载后无需重启即可生效。
+	for {
+		interval := statusSaveInterval()
+		write(time.Now().Add(interval))
+		time.Sleep(interval)
 	}
 }
 

@@ -77,6 +77,12 @@ type runtimeFileConfig struct {
 	Logs                          struct {
 		RetentionDays int `json:"retentionDays"` // 0 保留全部；正数保留含今天在内的 N 个日历日。
 	} `json:"logs"`
+	// Status 段可选，控制 monitor 状态快照（workbuddy-status.json）的落盘节奏。
+	// 该文件位于 /dropbox（rclone 挂载）上，写入过频会取消在途上传并触发 Dropbox 限流。
+	Status struct {
+		// SaveIntervalSeconds：落盘周期（秒）。省略或 <=0 用默认 60；有效范围 5–600。
+		SaveIntervalSeconds *int `json:"saveIntervalSeconds"`
+	} `json:"status"`
 	// Upstream 段可选，用于按网络状况调整上游超时（单位秒，<=0 或省略表示用默认值）。
 	Upstream struct {
 		// RequestProfile: legacy（省略/空值）保留旧行为；official 使用已抓取的国内桌面兼容参数。
