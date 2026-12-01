@@ -163,6 +163,9 @@ type growthEnvelope struct {
 // growthRequest 发一个成长任务请求并原样返回业务包络。
 // 不做 code!=0 即报错的处理 —— 调用方需要区分「HTTP 400 要降级」与
 // 「200 + 业务码非零（典型：task not completed，进度还没落账就来领奖）」。
+// 但会做形状守卫：2xx 响应体必须是带 code 字段的 JSON 对象，否则视为失败。
+// 上游/WAF 偶发返回 HTML 200，若直接忽略 json.Unmarshal 的错误，env.Code 会
+// 保持零值 0 而被当成业务成功（典型后果：领奖被记成 +0 积分后照常返回）。
 func growthRequest(ctx context.Context, method, url string, headers func(*http.Request), body io.Reader) (growthEnvelope, int, error) {
 	var env growthEnvelope
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
@@ -178,11 +181,20 @@ func growthRequest(ctx context.Context, method, url string, headers func(*http.R
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &env)
-	}
 	if resp.StatusCode >= 400 {
 		return env, resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(raw), 200))
+	}
+	if len(raw) > 0 {
+		// 用指针判定 code 字段是否存在：缺字段和 code=0 必须能区分开。
+		var probe struct {
+			Code *int            `json:"code"`
+			Msg  string          `json:"msg"`
+			Data json.RawMessage `json:"data"`
+		}
+		if perr := json.Unmarshal(raw, &probe); perr != nil || probe.Code == nil {
+			return env, resp.StatusCode, fmt.Errorf("响应不是业务包络（HTTP %d）：%s", resp.StatusCode, truncate(string(raw), 200))
+		}
+		env = growthEnvelope{Code: *probe.Code, Msg: probe.Msg, Data: probe.Data}
 	}
 	return env, resp.StatusCode, nil
 }
