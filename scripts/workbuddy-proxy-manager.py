@@ -265,7 +265,8 @@ def reserved_zcode_networks(doc: dict[str, Any], reserved_names: set[str]) -> se
     return networks
 
 
-def read_status(data_dir: Path) -> tuple[list[str], dict[str, dict[str, Any]]]:
+def read_status(data_dir: Path, excluded: set[str] | None = None) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    excluded = {"workbuddy-status.json", "workbuddy-proxy-state.json"} | (excluded or set())
     snapshot = read_json(data_dir / "workbuddy-status.json", {})
     rows: dict[str, dict[str, Any]] = {}
     if isinstance(snapshot, dict):
@@ -276,7 +277,7 @@ def read_status(data_dir: Path) -> tuple[list[str], dict[str, dict[str, Any]]]:
         for entry in data_dir.iterdir():
             if (entry.is_file() and entry.name.startswith("workbuddy")
                     and entry.name.endswith(".json")
-                    and entry.name != "workbuddy-status.json"):
+                    and entry.name not in excluded):
                 rows.setdefault(entry.name, {})
     except OSError:
         pass
@@ -411,7 +412,7 @@ def run(args: argparse.Namespace) -> int:
                 raise RuntimeError("mihomo 配置不是 YAML 对象")
             base_doc, previous_managed = load_base_config(proxy_dir, current_doc)
             strip_overlay(base_doc)
-            _, status_rows = read_status(data_dir)
+            _, status_rows = read_status(data_dir, {state_path.name})
             paths, rows = account_paths(data_dir, proxy_cfg, dict(status_rows))
             requested = len(paths)
             preallocated = {Path(str(value)).name for value in proxy_cfg.get("preallocatePaths", []) or []}

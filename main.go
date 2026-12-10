@@ -1216,7 +1216,13 @@ func isCredentialFile(name string) bool {
 	if !strings.HasPrefix(name, "workbuddy") || !strings.HasSuffix(name, ".json") {
 		return false
 	}
-	return name != statusSnapshotFile
+	if name == statusSnapshotFile || name == "workbuddy-proxy-state.json" {
+		return false
+	}
+	if configuredState := strings.TrimSpace(currentProxyConfig().StateFile); configuredState != "" && name == filepath.Base(configuredState) {
+		return false
+	}
+	return true
 }
 
 // collectConfiguredAuthPaths 解析应加载的凭据路径列表：

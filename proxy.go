@@ -249,7 +249,7 @@ func proxyPausedForPath(path string) bool {
 }
 
 func proxyPausedForAccount(acc *Account) bool {
-	if acc == nil || !proxyConfigEnabled() || !proxyPauseWithoutProxy() {
+	if acc == nil || acc.Disabled || acc.Auth == nil || !proxyConfigEnabled() || !proxyPauseWithoutProxy() {
 		return false
 	}
 	st := proxyStateSnapshot()
