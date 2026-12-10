@@ -141,6 +141,33 @@ func activePlanResource(r planResource, now time.Time) (bool, error) {
 	return true, nil // Status有效且无截止时间的长期权益。
 }
 
+// earliestPlanExpiry 返回当前有效权益中最早的截止时间；没有可靠截止字段时返回0。
+func earliestPlanExpiry(resources []planResource, now time.Time) (int64, error) {
+	var earliest time.Time
+	for _, resource := range resources {
+		active, err := activePlanResource(resource, now)
+		if err != nil {
+			return 0, err
+		}
+		if !active {
+			continue
+		}
+		for _, raw := range []json.RawMessage{resource.DeductionEndTime, resource.ExpiredTime, resource.CycleEndTime} {
+			end, present, err := planTimestamp(raw)
+			if err != nil {
+				return 0, err
+			}
+			if present && end.After(now) && (earliest.IsZero() || end.Before(earliest)) {
+				earliest = end
+			}
+		}
+	}
+	if earliest.IsZero() {
+		return 0, nil
+	}
+	return earliest.Unix(), nil
+}
+
 func safePlanName(name string) string {
 	name = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {

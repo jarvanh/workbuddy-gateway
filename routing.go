@@ -1132,12 +1132,24 @@ func authExpiresAt(acc *Account) int64 {
 	return acc.Auth.Auth.ExpiresAt
 }
 
-// sortedAccounts 按 accountOrder 返回账号顺序。expiringFirst：授权快到期的优先消耗。
+func quotaExpiresAt(acc *Account) int64 {
+	const far = int64(1 << 62)
+	if acc == nil || acc.QuotaExpiresAt <= 0 {
+		return far
+	}
+	return acc.QuotaExpiresAt
+}
+
+// sortedAccounts 按 accountOrder 返回账号顺序。无代理时先消耗已确认快过期的权益。
 func sortedAccounts(in []*Account) []*Account {
 	cfg := routingSnapshot()
 	out := append([]*Account(nil), in...)
 	if cfg.AccountOrder == "expiringFirst" {
+		serial := proxySerialRequired()
 		sort.SliceStable(out, func(i, j int) bool {
+			if serial && quotaExpiresAt(out[i]) != quotaExpiresAt(out[j]) {
+				return quotaExpiresAt(out[i]) < quotaExpiresAt(out[j])
+			}
 			return authExpiresAt(out[i]) < authExpiresAt(out[j])
 		})
 	}

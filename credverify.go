@@ -92,6 +92,9 @@ func verifyAccountUsable(ctx context.Context, auth StoredAuth) (bool, error) {
 		commonHeaders(r, prof)
 		r.Header.Set("Authorization", "Bearer "+auth.Auth.AccessToken)
 		r.Header.Set("X-Client-Platform", "web")
+		if auth.Account.UID != "" {
+			r.Header.Set("X-User-Id", auth.Account.UID)
+		}
 		if auth.Account.EnterpriseID != "" {
 			r.Header.Set("X-Enterprise-Id", auth.Account.EnterpriseID)
 		}

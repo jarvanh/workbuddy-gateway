@@ -647,6 +647,7 @@ type Account struct {
 	QuotaTotal      float64                       // 最近一次额度查询返回的周期总额度
 	QuotaUsed       float64                       // 最近一次额度查询返回的已用额度
 	QuotaRemaining  float64                       // 最近一次额度查询返回的剩余额度
+	QuotaExpiresAt  int64                         // 当前有效权益最早截止时间；未知为0
 	IsPaidUser      bool                          // 是否为付费用户（上游 IsPaidUser 原值）
 	PlanLabel       string                        // 官方套餐名称或已知套餐短名称
 	PlanCheckedAt   int64                         // 最近成功校验权益的时间；旧快照为0
@@ -1053,7 +1054,7 @@ func initHTTPClient() {
 	// 总超时会给整条流设一个硬上限（原为 180s），大请求长时间但持续有输出的流会被中途掐断，
 	// 导致上游 usage 丢失、客户端收到不完整响应，并被 CPA 判为 provider 故障而触发 503。
 	cfg.HttpClient = &http.Client{
-		Transport: &hotConfigTransport{transport: transport},
+		Transport: &proxyRoutingTransport{base: &hotConfigTransport{transport: transport}},
 		Jar:       jar,
 	}
 }
@@ -1324,6 +1325,7 @@ func restoreAccountRuntimeStateLocked() {
 		acc.QuotaTotal = state.QuotaTotal
 		acc.QuotaUsed = state.QuotaUsed
 		acc.QuotaRemaining = state.QuotaRemaining
+		acc.QuotaExpiresAt = state.QuotaExpiresAt
 		acc.IsPaidUser = state.IsPaidUser
 		acc.PlanLabel = state.PlanLabel
 		acc.PlanCheckedAt = state.PlanCheckedAt
@@ -1587,7 +1589,7 @@ func modelStateLocked(acc *Account, model string) *modelRuntimeState {
 }
 
 func usableForModelLocked(acc *Account, model string, now time.Time) (accountSelectionKind, bool) {
-	if acc.Disabled || acc.CooldownUntil.After(now) {
+	if acc.Disabled || acc.CooldownUntil.After(now) || proxyPausedForAccount(acc) {
 		return "", false
 	}
 	// 上游风控限制（11140）中的账号不参与任何调度；解封依赖真实成功一次或手动确认。
@@ -2493,6 +2495,10 @@ func ensureValidTokenFor(acc *Account) error {
 	if acc == nil {
 		return nil
 	}
+	if proxyPausedForAccount(acc) {
+		log.Printf("[Proxy] 账号 %s 因独立出口不足暂停 Token 续期", acc.Path)
+		return nil
+	}
 	accountMu.Lock()
 	disabled := acc.Disabled
 	hasAuth := acc.Auth != nil
@@ -2662,6 +2668,9 @@ func refreshTokenPayload(sa *StoredAuth) (int, error) {
 	headers := func(r *http.Request) {
 		commonHeaders(r, prof)
 		r.Header.Set("X-Refresh-Token", sa.Auth.RefreshToken)
+		if sa.Account.UID != "" {
+			r.Header.Set("X-User-Id", sa.Account.UID)
+		}
 		if sa.Account.EnterpriseID != "" {
 			r.Header.Set("X-Enterprise-Id", sa.Account.EnterpriseID)
 		}
@@ -3026,6 +3035,9 @@ func refreshAccountQuota(ctx context.Context, acc *Account) error {
 	if acc == nil {
 		return nil
 	}
+	if proxyPausedForAccount(acc) {
+		return fmt.Errorf("账号 %s 因独立代理出口不足已暂停额度查询", filepath.Base(acc.Path))
+	}
 	if !lockAccountWithContext(ctx, &acc.lock) {
 		return ctx.Err()
 	}
@@ -3052,6 +3064,9 @@ func refreshAccountQuota(ctx context.Context, acc *Account) error {
 		r.Header.Set("Authorization", "Bearer "+auth.Auth.AccessToken)
 		r.Header.Set("X-Client-Platform", "web")
 		r.Header.Set("X-Trace-ID", traceID)
+		if auth.Account.UID != "" {
+			r.Header.Set("X-User-Id", auth.Account.UID)
+		}
 	}
 	data, status, err := doJSONContext(ctx, cfg.HttpClient, http.MethodPost, prof.quotaSummaryURL(), headers, strings.NewReader("{}"))
 	if err != nil {
@@ -3073,6 +3088,15 @@ func refreshAccountQuota(ctx context.Context, acc *Account) error {
 		plan, planErr = identifyPlan(prof.Key, summary, resources, now)
 	}
 	wasExhausted, exhausted, plan := applyQuotaObservation(acc, total, used, remaining, false, paid, plan, planErr == nil, now)
+	if planErr == nil {
+		if expiry, expiryErr := earliestPlanExpiry(resources, now); expiryErr == nil {
+			accountMu.Lock()
+			acc.QuotaExpiresAt = expiry
+			accountMu.Unlock()
+		} else {
+			log.Printf("[套餐判断] traceId=%s 账号=%s 有效期无法提取，保留上次有效期，原因=%v", traceID, path, expiryErr)
+		}
+	}
 	if planErr != nil {
 		log.Printf("[套餐判断] traceId=%s 账号=%s 结果=待确认 原因=%v 显示=%s 业务影响=额度仍更新，不把接口失败误报为免费或试用", traceID, path, planErr, plan)
 	} else {
@@ -3123,6 +3147,9 @@ func refreshEnterpriseAccountQuota(ctx context.Context, acc *Account, auth Store
 	}
 	now := time.Now()
 	wasExhausted, exhausted, plan := applyQuotaObservation(acc, total, used, remaining, unlimited, false, planEnterprise, true, now)
+	accountMu.Lock()
+	acc.QuotaExpiresAt = 0
+	accountMu.Unlock()
 	log.Printf("[套餐判断] traceId=%s 账号=%s 结果=%s 说明=企业号没有个人套餐资源包，不调用 get-user-resource，显示=%s", traceID, path, planEnterprise, plan)
 	totalText := formatQuotaAmount(unlimited, "total", total)
 	remainText := formatQuotaAmount(unlimited, "remaining", remaining)
@@ -3500,6 +3527,9 @@ type accountSnapshot struct {
 	Path              string             `json:"path"`
 	SchedulingEnabled *bool              `json:"schedulingEnabled,omitempty"`
 	SchedulingReason  string             `json:"schedulingReason,omitempty"`
+	ProxyURL          string             `json:"proxyUrl,omitempty"`
+	ProxyPaused       bool               `json:"proxyPaused,omitempty"`
+	ProxyReason       string             `json:"proxyReason,omitempty"`
 	Edition           string             `json:"edition,omitempty"` // 站点标识（cn/intl）
 	Nickname          string             `json:"nickname"`
 	UID               string             `json:"uid"`
@@ -3514,6 +3544,7 @@ type accountSnapshot struct {
 	QuotaTotal        float64            `json:"quotaTotal,omitempty"`
 	QuotaUsed         float64            `json:"quotaUsed,omitempty"`
 	QuotaRemaining    float64            `json:"quotaRemaining"`
+	QuotaExpiresAt    int64              `json:"quotaExpiresAt,omitempty"`
 	IsPaidUser        bool               `json:"isPaidUser"`
 	PlanLabel         string             `json:"planLabel,omitempty"` // 官方套餐名称或已知短名称
 	PlanCheckedAt     int64              `json:"planCheckedAt,omitempty"`
@@ -3559,10 +3590,16 @@ func writeStatusSnapshot() error {
 	now := time.Now()
 	for _, acc := range accounts {
 		as := accountSnapshot{Path: acc.Path, Edition: acc.Profile().Key}
+		as.ProxyURL = proxyURLForAccount(acc)
+		as.ProxyPaused = proxyPausedForAccount(acc)
+		if as.ProxyPaused {
+			as.ProxyReason = "独立代理出口不足，账号已暂停"
+		}
 		as.Checkin = dailyCheckins.view(checkinTargetLocked(acc), now)
 		as.QuotaTotal = acc.QuotaTotal
 		as.QuotaUsed = acc.QuotaUsed
 		as.QuotaRemaining = acc.QuotaRemaining
+		as.QuotaExpiresAt = acc.QuotaExpiresAt
 		as.IsPaidUser = acc.IsPaidUser
 		as.PlanLabel = acc.PlanLabel
 		as.PlanCheckedAt = acc.PlanCheckedAt
@@ -3650,6 +3687,13 @@ func writeStatusSnapshot() error {
 		snap.Accounts = append(snap.Accounts, as)
 	}
 	annotateAccountPolicies(snap.Accounts)
+	for i := range snap.Accounts {
+		if snap.Accounts[i].ProxyPaused {
+			enabled := false
+			snap.Accounts[i].SchedulingEnabled = &enabled
+			snap.Accounts[i].SchedulingReason = snap.Accounts[i].ProxyReason
+		}
+	}
 	snap.ModelCatalog = buildAllModelStatSnapshots(now, accounts)
 	captureAccountStatsLocked()
 	for _, row := range snap.ModelCatalog {

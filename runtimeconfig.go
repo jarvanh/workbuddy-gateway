@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -97,6 +99,29 @@ func parseRuntimeConfig(data []byte) (runtimeFileConfig, error) {
 	}
 	if _, err := normalizeRequestProfile(c.Upstream.RequestProfile); err != nil {
 		return c, err
+	}
+	c.Proxy = normalizeProxyConfig(c.Proxy)
+	for i, raw := range c.Proxy.SubscriptionURLs {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return c, fmt.Errorf("proxy.subscriptionUrls[%d] 必须是有效的 http/https URL", i)
+		}
+	}
+	seenPorts := map[int]bool{}
+	for i, port := range c.Proxy.ListenerPorts {
+		if port < 1 || port > 65535 {
+			return c, fmt.Errorf("proxy.listenerPorts[%d] 端口超出范围", i)
+		}
+		if seenPorts[port] {
+			return c, fmt.Errorf("proxy.listenerPorts 不能包含重复端口")
+		}
+		seenPorts[port] = true
+	}
+	for i, raw := range c.Proxy.PreallocatePaths {
+		p := strings.TrimSpace(raw)
+		if p == "" || p != filepath.Base(p) || !strings.HasPrefix(p, "workbuddy") || !strings.HasSuffix(p, ".json") {
+			return c, fmt.Errorf("proxy.preallocatePaths[%d] 必须是 workbuddy*.json 文件名", i)
+		}
 	}
 	return c, nil
 }
@@ -500,6 +525,9 @@ func applyRuntimeConfig(c runtimeFileConfig, hot bool, trace string) error {
 		setLogConfig(c.Log.Dir, logKeep)
 		setDataDir(c.Data.Dir)
 	}
+	// Relative proxy.stateFile is resolved against data.dir, so configure it
+	// after the cold-start data directory has been installed.
+	setProxyConfig(c.Proxy)
 	// 响应头先行宽限期：未配置用默认 30s，显式 0 完全禁用（回到旧行为）。
 	grace := upstreamEarlyFlushGraceDefault
 	if n := c.Upstream.EarlyFlushGraceSeconds; n != nil && *n >= 0 {

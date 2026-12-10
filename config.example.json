@@ -37,6 +37,16 @@
     "MaxAcc": 4,
     "MaxGlobal": 0
   },
+  "proxy": {
+    "enabled": false,
+    "stateFile": "workbuddy-proxy-state.json",
+    "subscriptionUrls": [],
+    "listenerPorts": [],
+    "preallocatePaths": [],
+    "pauseWithoutProxy": true,
+    "serialFallback": true,
+    "stateMaxAgeSeconds": 300
+  },
   "debug": {
     "enabled": false,
     "fullRequests": false

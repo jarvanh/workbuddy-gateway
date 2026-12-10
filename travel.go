@@ -52,6 +52,9 @@ func buddyActivityHeaders(auth *StoredAuth) func(*http.Request) {
 		r.Header.Set("Authorization", "Bearer "+auth.Auth.AccessToken)
 		r.Header.Set("Accept", "application/json")
 		r.Header.Set("X-Product-Code", "workbuddy")
+		if auth.Account.UID != "" {
+			r.Header.Set("X-User-Id", auth.Account.UID)
+		}
 	}
 }
 

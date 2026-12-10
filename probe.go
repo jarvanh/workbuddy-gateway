@@ -95,7 +95,7 @@ func handleAdminProbe(w http.ResponseWriter, r *http.Request) {
 
 	targets := make([]*Account, 0, len(candidates))
 	for _, acc := range candidates {
-		if acc.Disabled || accountRestrictedLocked(acc) {
+		if acc.Disabled || proxyPausedForAccount(acc) || accountRestrictedLocked(acc) {
 			continue
 		}
 		if req.Auth != "" && !probeAuthMatches(acc, req.Auth) {
@@ -189,7 +189,7 @@ func probeAccountModel(ctx context.Context, acc *Account, model string) probeRes
 		log.Printf("[Probe] traceId=%s 模型=%s 凭据=%s 结果=跳过 原因=%s 说明=等待账号锁后重新检查热配置，未调用上游", newTraceID(), model, filepath.Base(acc.Path), reason)
 		return result
 	}
-	if acc.Disabled || acc.Auth == nil || acc.Auth.Auth.AccessToken == "" {
+	if acc.Disabled || proxyPausedForAccount(acc) || acc.Auth == nil || acc.Auth.Auth.AccessToken == "" {
 		accountMu.Unlock()
 		result.Status = "skipped"
 		result.Detail = "账号失效或无凭据"

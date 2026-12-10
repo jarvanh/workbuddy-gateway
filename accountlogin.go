@@ -192,12 +192,14 @@ func scheduleForgetLoginSession(id string) {
 // beginAccountLogin 复用 CLI login 的同一条流程：先取 state 与二维码，再轮询换取 token 并落地凭据。
 func beginAccountLogin(site, targetPath string) (*loginSession, error) {
 	prof := profileForEdition(site)
-	client := &http.Client{Timeout: 30 * time.Second, Jar: cfg.HttpClient.Jar}
+	baseClient := httpClientForPath(targetPath)
+	client := *baseClient
+	client.Timeout = 30 * time.Second
 	pollHeaders := func(r *http.Request) {
 		commonHeaders(r, prof)
 		r.Header.Set("X-No-Authorization", "1")
 	}
-	data, _, err := doJSON(client, http.MethodPost, prof.authStateURL(), nil, bytes.NewReader([]byte("{}")))
+	data, _, err := doJSON(&client, http.MethodPost, prof.authStateURL(), nil, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return nil, fmt.Errorf("获取登录状态失败: %w", err)
 	}
@@ -210,7 +212,7 @@ func beginAccountLogin(site, targetPath string) (*loginSession, error) {
 	s := &loginSession{
 		ID: newLoginSessionID(), Site: prof.Key, File: filepath.Base(targetPath),
 		AuthURL: st.AuthURL, state: st.State, deadline: time.Now().Add(prof.LoginTTL),
-		client: client, prof: prof, cancel: cancel, status: "pending",
+		client: &client, prof: prof, cancel: cancel, status: "pending",
 	}
 	go s.run(ctx, targetPath, pollHeaders)
 	return s, nil

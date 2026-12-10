@@ -73,6 +73,7 @@ type runtimeFileConfig struct {
 	// 不解析或执行其中规则；新的文本替换统一由 Identity 控制。
 	DeprecatedPromptCompatibility json.RawMessage      `json:"promptCompatibility,omitempty"`
 	Concurrent                    concurrentFileConfig `json:"concurrent"`
+	Proxy                         proxyFileConfig      `json:"proxy"`
 	Debug                         debugFileConfig      `json:"debug"`
 	Logs                          struct {
 		RetentionDays int `json:"retentionDays"` // 0 保留全部；正数保留含今天在内的 N 个日历日。
