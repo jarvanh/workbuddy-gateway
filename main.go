@@ -38,8 +38,8 @@ import (
 
 // fork：版本值不参与 CI 产物（release.yml 以 tag 经 -ldflags 注入 main.version），
 // 保持 var 供本地 -ldflags 注入（const 会使注入失效，见 MEMORY.md 发版约定）。
-// 上游 v1.14.47 把 version 收进 const 块；fork 维持 var，值不随发版更新（真实版本=tag 注入）。
-var version = "1.29.27"
+// 上游 v1.14.47 起把 version 收进 const 块；fork 维持 var，值不随发版更新（真实版本=tag 注入）。
+var version = "1.29.38"
 
 const (
 	// 状态快照文件名：serve 后台周期写入，monitor 前台命令实时读取展示
@@ -374,7 +374,7 @@ func doUpstreamRequest(r *http.Request, acc *Account, prof *upstreamProfile, ups
 			"decoded_body_bytes": len(upstreamBytes), "wire_body_bytes": len(wireBytes),
 			"site": prof.Key, "business_impact": "仅模型出站；两站均应用桌面端身份（版本按站点），不记录认证或正文",
 		})
-		if debugLoggingEnabled() {
+		if debugLoggingEnabled() && !usesObservedDesktopHeaders(profile, prof) {
 			req.Header.Set("X-Trace-ID", debugTraceID(r))
 			req.Header.Set("X-Parent-Request-ID", strconv.FormatUint(reqID, 10))
 		}
@@ -452,9 +452,9 @@ var (
 	profileCN = upstreamProfile{
 		Key: "cn", Label: "国内站",
 		Base: "https://copilot.tencent.com", DefaultBase: "https://copilot.tencent.com",
-		ChatBase: "https://www.workbuddy.cn", Origin: "https://www.codebuddy.cn",
-		Platform: "VSCode", ClientUA: "CLI/2.143.1 CodeBuddy/2.143.1",
-		ClientID: "codebuddy-cli", ClientVer: "2.143.1", Product: "SaaS",
+		ChatBase: "https://copilot.tencent.com", Origin: "https://www.codebuddy.cn",
+		Platform: "CLI", ClientUA: "CLI/2.191.3 CodeBuddy/2.191.3",
+		ClientID: "codebuddy-cli", ClientVer: "2.191.3", Product: "SaaS",
 		LoginTTL: 5 * time.Minute,
 	}
 	profileINTL = upstreamProfile{
@@ -636,36 +636,36 @@ type Config struct {
 
 // Account 表示一个 CodeBuddy 账号凭据及其运行时状态。
 type Account struct {
-	Path            string                        // 凭据文件路径
-	Auth            *StoredAuth                   // 凭据内容（失效标记恢复时可能为 nil）
-	CooldownUntil   time.Time                     // 冷却截止时间（429 频率限制后自动屏蔽到该时间）
-	CooldownMsg     string                        // 触发冷却的原因/上游提示
-	RestrictedUntil time.Time                     // 上游风控限制（11140）解除时间；只有真实成功一次才清除
-	RestrictedAt    time.Time                     // 首次命中风控限制的时刻
-	RestrictedMsg   string                        // 命中时的上游提示（截断落盘）
-	Disabled        bool                          // 授权失效（token 过期且无法刷新/已撤销）：禁止调度
-	AuthInvalid     bool                          // 上游明确判定刷新令牌已撤销：登录失效，优先级高于其他账号状态
-	DisabledReason  string                        // 失效原因，用于控制台展示
-	Nickname        string                        // 失效标记持久化字段：昵称（Auth 为 nil 时使用）
-	UID             string                        // 失效标记持久化字段：UID
-	Edition         string                        // 站点标识（cn/intl）：失效标记恢复时 Auth 为 nil 也可见
-	QuotaTotal      float64                       // 最近一次额度查询返回的周期总额度
-	QuotaUsed       float64                       // 最近一次额度查询返回的已用额度
-	QuotaRemaining  float64                       // 最近一次额度查询返回的剩余额度
-	QuotaExpiresAt  int64                         // 当前有效权益最早截止时间；未知为0
-	IsPaidUser      bool                          // 是否为付费用户（上游 IsPaidUser 原值）
-	PlanLabel       string                        // 官方套餐名称或已知套餐短名称
-	PlanCheckedAt   int64                         // 最近成功校验权益的时间；旧快照为0
-	PlanStale       bool                          // 最近查询失败，展示时标记旧结果
-	QuotaKnown      bool                          // 是否已成功获取过额度
-	QuotaExhausted  bool                          // 已确认额度为 0；额度扫描发现恢复后自动解除
-	QuotaUnlimited  bool                          // 企业版 limitNum=-1：分配额度不限，禁止按 0 余额阻断
-	ModelStates     map[string]*modelRuntimeState // 按模型隔离的成本、限流和额度阻断状态
-	inFlight        map[uint64]inFlightReserve    // 在途预留：reqID → 预留 credit（运行时，不入盘）
-	reqWindow       map[uint64]bool               // 派发时窗口状态：reqID → 是否窗口内发出（记账分域依据，运行时，不入盘）
-	fingerprint     string                        // 凭据文件变更指纹（mtime+size，凭据热加载用）
-	lock            sync.RWMutex                  // 凭据维护写锁；模型发送共享读锁，并发数由 concurrent 控制
-	// 续期失败计数（仅内存，重启清零）：单次失败可能是上游抖动，连续失败才判定登录态失效。
+	Path             string                        // 凭据文件路径
+	Auth             *StoredAuth                   // 凭据内容（失效标记恢复时可能为 nil）
+	CooldownUntil    time.Time                     // 冷却截止时间（429 频率限制后自动屏蔽到该时间）
+	CooldownMsg      string                        // 触发冷却的原因/上游提示
+	RestrictedUntil  time.Time                     // 上游风控限制（11140）解除时间；只有真实成功一次才清除
+	RestrictedAt     time.Time                     // 首次命中风控限制的时刻
+	RestrictedMsg    string                        // 命中时的上游提示（截断落盘）
+	Disabled         bool                          // 授权失效（token 过期且无法刷新/已撤销）：禁止调度
+	AuthInvalid      bool                          // 上游明确判定刷新令牌已撤销：登录失效，优先级高于其他账号状态
+	DisabledReason   string                        // 失效原因，用于控制台展示
+	Nickname         string                        // 失效标记持久化字段：昵称（Auth 为 nil 时使用）
+	UID              string                        // 失效标记持久化字段：UID
+	Edition          string                        // 站点标识（cn/intl）：失效标记恢复时 Auth 为 nil 也可见
+	QuotaTotal       float64                       // 最近一次额度查询返回的周期总额度
+	QuotaUsed        float64                       // 最近一次额度查询返回的已用额度
+	QuotaRemaining   float64                       // 最近一次额度查询返回的剩余额度
+	QuotaExpiresAt   int64                         // 当前有效权益最早截止时间；未知为0
+	IsPaidUser       bool                          // 是否为付费用户（上游 IsPaidUser 原值）
+	PlanLabel        string                        // 官方套餐名称或已知套餐短名称
+	PlanCheckedAt    int64                         // 最近成功校验权益的时间；旧快照为0
+	PlanStale        bool                          // 最近查询失败，展示时标记旧结果
+	QuotaKnown       bool                          // 是否已成功获取过额度
+	QuotaExhausted   bool                          // 已确认额度为 0；额度扫描发现恢复后自动解除
+	QuotaUnlimited   bool                          // 企业版 limitNum=-1：分配额度不限，禁止按 0 余额阻断
+	ModelStates      map[string]*modelRuntimeState // 按模型隔离的成本、限流和额度阻断状态
+	inFlight         map[uint64]inFlightReserve    // 在途预留：reqID → 预留 credit（运行时，不入盘）
+	reqWindow        map[uint64]bool               // 派发时窗口状态：reqID → 是否窗口内发出（记账分域依据，运行时，不入盘）
+	fingerprint      string                        // 凭据文件变更指纹（mtime+size，凭据热加载用）
+	lock             sync.RWMutex                  // 凭据维护写锁；模型发送共享读锁，并发数由 concurrent 控制
+	refreshRound     uint64                        // 由 lock 保护，同一轮并发 401 共享续期结果	// 续期失败计数（仅内存，重启清零）：单次失败可能是上游抖动，连续失败才判定登录态失效。
 	RefreshFailCount int
 	LastRefreshError string
 }
@@ -2544,7 +2544,10 @@ func refreshAccountToken(acc *Account, reason, trace string) error {
 	// 与该账号的上游请求串行，避免刷新过程中请求读到一半更新的 Token。
 	acc.lock.Lock()
 	defer acc.lock.Unlock()
+	return refreshAccountTokenLocked(acc, reason, trace)
+}
 
+func refreshAccountTokenLocked(acc *Account, reason, trace string) error {
 	accountMu.Lock()
 	if acc.Disabled || acc.Auth == nil || acc.Auth.Auth.RefreshToken == "" {
 		accountMu.Unlock()
@@ -2555,16 +2558,25 @@ func refreshAccountToken(acc *Account, reason, trace string) error {
 		log.Printf("[Auth] traceId=%s 账号 %s 按需续期跳过：等待期间其他请求已完成刷新，继续使用有效凭据", trace, acc.Path)
 		return nil
 	}
-	refreshed := *acc.Auth
+	original := acc.Auth
+	refreshed := *original
 	oldTokens := refreshed.Auth // 覆盖前校验要比对旧凭据，先留存副本。
 	path := acc.Path
 	oldExpiresAt := refreshed.Auth.ExpiresAt
 	accountMu.Unlock()
+	acc.refreshRound++
 
 	log.Printf("[Auth] traceId=%s 账号 %s 开始刷新 Token，触发方式=%s，站点=%s，刷新前访问令牌过期时间=%s",
 		trace, path, reason, profileForEdition(refreshed.Edition).Label, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"))
 	status, err := refreshTokenPayload(&refreshed)
 	if err != nil {
+		accountMu.Lock()
+		replaced := acc.Auth != original
+		accountMu.Unlock()
+		if replaced {
+			log.Printf("[Auth] traceId=%s 账号 %s 刷新返回前凭据已被重新登录替换，丢弃旧刷新结果，不改变新会话状态", trace, path)
+			return nil
+		}
 		kind := refreshFailureTransient
 		if isUpstreamJSONAuthFailure(status, err) {
 			kind = refreshFailureSessionDead
@@ -2578,6 +2590,8 @@ func refreshAccountToken(acc *Account, reason, trace string) error {
 		summary := refreshFailureSummary(kind, status, err)
 		count := recordRefreshFailure(acc, summary)
 		if kind == refreshFailureSessionDead {
+			log.Printf("[续期拒绝] traceId=%s 账号=%s HTTP=%d 业务码=%s 原因=%s",
+				trace, filepath.Base(path), status, refreshRejectionCode(err), refreshRejectionReason(err))
 			markAccountLoginInvalid(acc, "上游拒绝续期：登录失效，请重新登录", trace)
 		} else {
 			log.Printf("[Auth] traceId=%s 账号=%s 阶段=刷新凭据 结果=临时失败 连续失败=%d 判定=%s 业务影响=未停用账号，保留原凭据等待后续续期",
@@ -2586,8 +2600,14 @@ func refreshAccountToken(acc *Account, reason, trace string) error {
 		return err
 	}
 	// 覆盖前校验：新凭据必须仍属于同一账号且确实可用，否则保留旧凭据不覆盖。
-	if err := validateRefreshedCredential(path, &refreshed, oldTokens, trace); err != nil {
-		accountMu.Lock()
+	err = validateRefreshedCredential(path, &refreshed, oldTokens, trace)
+	accountMu.Lock()
+	if acc.Auth != original {
+		accountMu.Unlock()
+		log.Printf("[Auth] traceId=%s 账号 %s 续期期间凭据已替换，忽略旧结果", trace, path)
+		return nil
+	}
+	if err != nil {
 		acc.LastRefreshError = "新凭据未通过覆盖前校验: " + err.Error()
 		accountMu.Unlock()
 		log.Printf("[Auth] traceId=%s 账号 %s 新凭据未通过覆盖前校验，已放弃本次覆盖并保留原凭据；原因=%v 业务影响=账号继续使用原凭据，不销毁、不降级",
@@ -2595,6 +2615,7 @@ func refreshAccountToken(acc *Account, reason, trace string) error {
 		return err
 	}
 	if err := saveAuthTo(path, &refreshed); err != nil {
+		accountMu.Unlock()
 		log.Printf("[Auth] traceId=%s 账号 %s Token 已从上游刷新，但写回凭据失败，内存与磁盘均保留旧凭据: %v", trace, path, err)
 		return fmt.Errorf("写回凭据失败: %w", err)
 	}
@@ -2602,7 +2623,6 @@ func refreshAccountToken(acc *Account, reason, trace string) error {
 	if st, statErr := os.Stat(path); statErr == nil {
 		fingerprint = accountFingerprint(st)
 	}
-	accountMu.Lock()
 	if !acc.Disabled {
 		acc.Auth = &refreshed
 		acc.Edition = profileForEdition(refreshed.Edition).Key
@@ -2638,7 +2658,30 @@ func recordRefreshFailure(acc *Account, summary string) int {
 func refreshTokenPayload(sa *StoredAuth) (int, error) {
 	registerCredentialSecrets(sa)
 	prof := profileForEdition(sa.Edition)
+	var body io.Reader
 	headers := func(r *http.Request) {
+		if prof.Key == "cn" {
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Accept", "application/json, text/plain, */*")
+			r.Header.Set("X-Requested-With", "XMLHttpRequest")
+			r.Header.Set("User-Agent", prof.ClientUA)
+			r.Header.Set("X-Product", prof.Product)
+			r.Header.Set("X-Client-Version", prof.ClientVer)
+			r.Header.Set("X-Client-Platform", "linux")
+			r.Header.Set("X-Client-Product", "CodeBuddy")
+			r.Header.Set("X-Request-ID", strings.ReplaceAll(uuid.NewString(), "-", ""))
+			r.Header.Set("X-Refresh-Token", sa.Auth.RefreshToken)
+			r.Header.Set("X-Auth-Refresh-Source", "plugin")
+			domain := strings.TrimSpace(sa.Auth.Domain)
+			if domain == "" {
+				domain = "copilot.tencent.com"
+			}
+			r.Header.Set("X-Domain", domain)
+			if sa.Account.EnterpriseID != "" {
+				r.Header.Set("X-Enterprise-Id", sa.Account.EnterpriseID)
+			}
+			return
+		}
 		commonHeaders(r, prof)
 		r.Header.Set("X-Refresh-Token", sa.Auth.RefreshToken)
 		if sa.Account.UID != "" {
@@ -2649,8 +2692,11 @@ func refreshTokenPayload(sa *StoredAuth) (int, error) {
 		}
 		r.Header.Set("X-Auth-Refresh-Source", "workbuddy")
 	}
+	if prof.Key == "cn" {
+		body = bytes.NewReader([]byte("{}"))
+	}
 
-	data, status, err := doJSON(cfg.HttpClient, http.MethodPost, prof.tokenRefreshURL(), headers, nil)
+	data, status, err := doJSON(cfg.HttpClient, http.MethodPost, prof.tokenRefreshURL(), headers, body)
 	if err != nil {
 		return status, fmt.Errorf("上游刷新拒绝 (HTTP %d): %w", status, err)
 	}
@@ -4591,13 +4637,15 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, traceID string, reqID 
 		case selectionProbeExhausted:
 			log.Printf("[ModelProbe] requestId=%d 账号 %s 付费余额已耗尽，但模型 %s 收费属性未知；执行一次受控探测，5分钟内不重复探测", reqID, acc.Path, modelName)
 		}
+		retriedAuth := false
+	sendModel:
 		releaseSlot, slotErr := acquireModelConcurrency(r, acc, reqID, traceID)
 		if slotErr != nil {
 			recordModelFailure(modelName, "concurrent_wait_canceled")
 			writeUpstreamError(w, r, http.StatusServiceUnavailable, "concurrent_wait_canceled", "等待模型并发名额时请求已取消，未发送上游")
 			return nil, nil, nil, false
 		}
-		if err := ensureValidTokenFor(acc, traceID); err != nil {
+		if !retriedAuth && ensureValidTokenFor(acc, traceID) != nil {
 			releaseSlot()
 			lastAccountErr = "本次无法完成凭据续期"
 			continue
@@ -4613,6 +4661,7 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, traceID string, reqID 
 		disabled := acc.Disabled
 		disabledReason := acc.DisabledReason
 		prof := acc.Profile()
+		sentAuth, round := acc.Auth, acc.refreshRound
 		accountMu.Unlock()
 		if disabled {
 			acc.lock.RUnlock()
@@ -4666,6 +4715,7 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, traceID string, reqID 
 			resp.Body.Close()
 			upstreamCancel()
 			errStr := string(errBody)
+			logAuthChallenge(resp, traceID)
 			debugFullUpstreamError(r, resp, errBody)
 			debugEvent(r, "warn", "upstream_response_rejected", map[string]any{
 				"upstream_host": prof.chatURL(),
@@ -4746,7 +4796,20 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, traceID string, reqID 
 				continue // 尝试下一个账号
 			}
 
-			if isAuthFailure(resp.StatusCode, errStr) {
+			if resp.StatusCode == http.StatusUnauthorized && authChallengeCode(resp.Header) == "invalid_token" && !parseRestrictionEnvelope(errBody).usesCode() {
+				if !retriedAuth && refreshRejectedAccess(r.Context(), acc, sentAuth, round, traceID) {
+					retriedAuth = true
+					log.Printf("[Auth] traceId=%s 账号=%s 已更新访问令牌，原账号重试一次", traceID, acc.Path)
+					goto sendModel
+				}
+				accountMu.Lock()
+				invalid := acc.AuthInvalid
+				accountMu.Unlock()
+				if invalid {
+					lastAccountErr = "上游拒绝续期，登录失效，请重新登录"
+					continue
+				}
+			} else if isAuthFailure(resp.StatusCode, errStr) {
 				lastAccountErr = fmt.Sprintf("上游确认登录失效（HTTP %d），请重新登录", resp.StatusCode)
 				markAccountLoginInvalid(acc, lastAccountErr, traceID)
 				continue
@@ -5566,6 +5629,7 @@ func doJSONContext(ctx context.Context, client *http.Client, method, fullURL str
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 400 {
+		logAuthChallenge(resp, req.Header.Get("X-Trace-ID"))
 		return nil, resp.StatusCode, &upstreamJSONError{body: raw, message: fmt.Sprintf("http_error: upstream %d: %s", resp.StatusCode, raw)}
 	}
 	var env apiEnvelope

@@ -155,22 +155,47 @@ func TestOfficialHeadersModelOnlyAndInternationalFallback(t *testing.T) {
 				}
 				continue
 			}
-			// official：两站都应用桌面身份；UA/版本按站点区分（hub 5.8.3 CN / 5.8.4 intl）。
-			wantUA, wantVer := observedDesktopUA, observedDesktopVerCN
-			if prof.Key != "cn" {
-				wantUA, wantVer = observedDesktopUAINTL, observedDesktopVerINTL
+			if prof.Key == "cn" {
+				// CN：官方 CLI 2.191.3 契约（上游 v1.14.49 对齐）。
+				if req.Header.Get("User-Agent") != observedCNCLIUA ||
+					req.Header.Get("Accept") != "application/json" ||
+					req.Header.Get("X-IDE-Type") != "CLI" ||
+					req.Header.Get("X-IDE-Name") != "CLI" ||
+					req.Header.Get("X-IDE-Version") != observedCNCLIVersion {
+					t.Fatal("observed CN CLI 2.191.3 header contract not met")
+				}
+				for name, want := range map[string]string{
+					"X-Requested-With": "XMLHttpRequest", "x-stainless-os": "Linux",
+					"x-stainless-package-version": "7.39.0", "x-stainless-runtime": "node",
+					"x-stainless-runtime-version": "v24.21.0", "X-Client-Version": observedCNCLIVersion,
+					"X-Client-Platform": "linux", "X-Client-Product": "CodeBuddy",
+					"X-Private-Data": "false", "X-Codebuddy-Request": "1",
+					"X-Agent-Intent": "craft", "X-Agent-Runtime": "other",
+					"X-Agent-Purpose": "conversation", "X-Agent-Type": "main",
+					"X-Agent-Core": "agent-cli", "X-Feature-Module": "cli_local",
+					"X-Product": "SaaS",
+				} {
+					if got := req.Header.Get(name); got != want {
+						t.Fatalf("CN header %s=%q want %q", name, got, want)
+					}
+				}
+			} else {
+				// INTL：保留 fork 桌面身份（hub 5.8.4 抓包）。
+				if req.Header.Get("User-Agent") != observedDesktopUAINTL ||
+					req.Header.Get("Accept") != "application/json" ||
+					req.Header.Get("X-IDE-Name") != "WorkBuddy" ||
+					req.Header.Get("X-IDE-Version") != observedDesktopVerINTL {
+					t.Fatal("intl desktop identity not met")
+				}
 			}
-			if req.Header.Get("User-Agent") != wantUA ||
-				req.Header.Get("Accept") != "application/json" ||
-				req.Header.Get("X-IDE-Name") != "WorkBuddy" ||
-				req.Header.Get("X-IDE-Version") != wantVer ||
-				req.Header.Get("X-Request-ID") != req.Header.Get(conversationMessageIDHeader) ||
+			if req.Header.Get("X-Request-ID") != req.Header.Get(conversationMessageIDHeader) ||
 				len(req.Header.Get("X-Request-ID")) != 32 {
-				t.Fatal("observed desktop header contract not met")
+				t.Fatal("request/message ID contract not met")
 			}
-			for _, name := range []string{"X-Client-ID", "X-Refresh-Token", "X-Device-Token", "X-Machine-ID", "X-Session-ID"} {
+			// Origin/Referer 按站点区分（CN 必空、INTL 桌面身份必带），由下方分站断言覆盖。
+			for _, name := range []string{"X-Client-ID", "X-Refresh-Token", "X-Device-Token", "X-Device-Token-Error", "acp-connection-id", "X-Parent-Request-ID"} {
 				if req.Header.Get(name) != "" {
-					t.Fatalf("unexpected header %s", name)
+					t.Fatalf("unexpected header %s=%q", name, req.Header.Get(name))
 				}
 			}
 			if prof.Key == "cn" {
@@ -189,14 +214,18 @@ func TestOfficialHeadersModelOnlyAndInternationalFallback(t *testing.T) {
 					t.Fatal("intl desktop identity incomplete")
 				}
 			}
-			for name, want := range map[string]string{
-				"X-Requested-With": "XMLHttpRequest", "x-stainless-runtime": "node",
-				"x-stainless-runtime-version": "v22.21.1", "X-Agent-Intent": "craft",
-				"X-Agent-Purpose": "conversation", "X-Agent-Type": "main", "X-Product": "SaaS",
-			} {
-				if got := req.Header.Get(name); got != want {
-					t.Fatalf("header %s=%q want %q", name, got, want)
-				}
+			turn := req.Header.Get(conversationRequestIDHeader)
+			if len(turn) != 32 || req.Header.Get("X-Root-Request-ID") != turn {
+				t.Fatalf("inconsistent root/turn ID: turn=%q root=%q", turn, req.Header.Get("X-Root-Request-ID"))
+			}
+			trace, span := req.Header.Get("X-B3-TraceId"), req.Header.Get("X-B3-SpanId")
+			if len(trace) != 32 || len(span) != 16 || req.Header.Get("traceparent") != "00-"+trace+"-"+span+"-01" ||
+				req.Header.Get("b3") != trace+"-"+span+"-1" || req.Header.Get("X-B3-Sampled") != "1" ||
+				req.Header.Get("X-Trace-ID") != trace {
+				t.Fatal("inconsistent upstream trace headers")
+			}
+			if req.Header.Get("X-Tenant-Id") != "" {
+				t.Fatal("unexpected tenant context")
 			}
 			if req.Header.Get("Authorization") != "Bearer synthetic-access" {
 				t.Fatal("model access token was lost")
@@ -265,6 +294,83 @@ func TestDeviceTokenPipeline(t *testing.T) {
 	applyObservedDesktopHeaders(custom, &profileINTL, requestProfileOfficial)
 	if custom.Header.Get("X-Domain") != "ent.example" {
 		t.Fatal("credential domain must not be overridden")
+	}
+}
+
+func TestOfficialTraceAndTenantContext(t *testing.T) {
+	in := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	in.Header.Set("acp-connection-id", "616ae671-f165-48dd-bf92-352a8f14baa8")
+	prepareConversationContext(in, nil)
+	var auth StoredAuth
+	auth.Account.EnterpriseID = "ent-1"
+	send := func() http.Header {
+		out := httptest.NewRequest("POST", profileCN.chatURL(), nil).WithContext(in.Context())
+		backendHeaders(out, &auth, &profileCN)
+		applyObservedDesktopHeaders(out, &profileCN, "official")
+		return out.Header
+	}
+	a, b := send(), send()
+	if a.Get("X-Tenant-ID") != "ent-1" || a.Get("acp-connection-id") != "" ||
+		a.Get("X-B3-TraceId") != b.Get("X-B3-TraceId") || a.Get("X-Trace-ID") != a.Get("X-B3-TraceId") ||
+		a.Get("X-B3-SpanId") == b.Get("X-B3-SpanId") {
+		t.Fatal("wrong tenant, stripped acp header, or retry trace context")
+	}
+}
+
+func TestOfficialDebugLoggingDoesNotMutateCNOutboundHeaders(t *testing.T) {
+	isolatedGatewayConfig(t)
+	withRequestProfile(t, "official")
+	var sinkBuf bytes.Buffer
+	sink := &debugJSONSink{writer: &sinkBuf}
+	debugSinkMu.Lock()
+	oldSink := debugSink
+	debugSink = sink
+	debugSinkMu.Unlock()
+	oldClient := cfg.HttpClient
+	t.Cleanup(func() {
+		cfg.HttpClient = oldClient
+		debugSinkMu.Lock()
+		debugSink = oldSink
+		debugSinkMu.Unlock()
+	})
+	var captured http.Header
+	cfg.HttpClient = &http.Client{Transport: retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		captured = req.Header.Clone()
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	in := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ensureDebugRequestContext(in, "00000000-0000-4000-8000-000000000099", time.Now())
+	prepareConversationContext(in, nil)
+	acc := &Account{Path: "cn.json", Edition: "cn", Auth: &StoredAuth{Edition: "cn", Auth: StoredTokens{AccessToken: "synthetic-access"}}}
+	resp, cancel, err := doUpstreamRequest(in, acc, &profileCN, []byte(`{"model":"hy4flash-free"}`), 42, "00000000-0000-4000-8000-000000000099")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	defer resp.Body.Close()
+	if captured.Get("X-Parent-Request-ID") != "" {
+		t.Fatalf("debug logging leaked X-Parent-Request-ID=%q", captured.Get("X-Parent-Request-ID"))
+	}
+	if trace := captured.Get("X-Trace-ID"); len(trace) != 32 || trace != captured.Get("X-B3-TraceId") {
+		t.Fatalf("debug logging overwrote OTel X-Trace-ID=%q b3=%q", trace, captured.Get("X-B3-TraceId"))
+	}
+}
+
+func TestAuthChallengeCode(t *testing.T) {
+	for value, want := range map[string]string{
+		"": "missing",
+		`Bearer realm="copilot", error="invalid_token"`: "invalid_token",
+		`Bearer error=insufficient_scope`:               "insufficient_scope",
+		`Basic realm="invalid_token"`:                   "other",
+		`Bearer error="private-data"`:                   "other",
+	} {
+		h := make(http.Header)
+		if value != "" {
+			h.Set("WWW-Authenticate", value)
+		}
+		if got := authChallengeCode(h); got != want {
+			t.Errorf("challenge=%q want %q", got, want)
+		}
 	}
 }
 
@@ -340,7 +446,7 @@ func TestOfficialThreeProtocolsReachSameDecodedUpstream(t *testing.T) {
 	})
 	captured := make(chan map[string]any, 6)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Content-Encoding") != "gzip" || r.Header.Get("User-Agent") != observedDesktopUA {
+		if r.Header.Get("Content-Encoding") != "gzip" || r.Header.Get("User-Agent") != observedCNCLIUA {
 			t.Error("official wire request must use gzip and observed headers")
 		}
 		if r.Header.Get("X-Request-ID") != r.Header.Get(conversationMessageIDHeader) {

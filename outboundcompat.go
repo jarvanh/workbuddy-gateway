@@ -10,18 +10,20 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+
+	"github.com/google/uuid"
 )
 
 const (
 	requestProfileLegacy   = "legacy"
 	requestProfileOfficial = "official"
-	// 固定为 2026-10-21 国内桌面实抓版本，不声称跟随官网最新版本。
-	observedDesktopUA = "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0"
+	// 国内站对齐官方 @tencent-ai/codebuddy-code@2.191.3 Linux CLI 实抓请求头。
+	observedCNCLIVersion = "2.191.3"
+	observedCNCLIUA      = "CLI/2.191.3 CodeBuddy/2.191.3"
 	// 国际站桌面端身份按 workbuddy2api-hub wb_identity（2026-10-16 5.8.4 mitmproxy
 	// 抓包）与 9router PR #753（从 5.8.4 发行包反读）对齐：UA 第二段是小写
 	// workbuddy-ai（国际版 applicationName），版本 5.8.4。
 	observedDesktopUAINTL     = "WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0"
-	observedDesktopVerCN      = "5.8.3"
 	observedDesktopVerINTL    = "5.8.4"
 	observedDesktopDomainINTL = "www.workbuddy.ai"
 )
@@ -190,15 +192,17 @@ func usesObservedDesktopHeaders(profile string, prof *upstreamProfile) bool {
 	return profile == requestProfileOfficial
 }
 
-// 只用于模型请求。登录/刷新/额度接口继续沿用原有鉴权逻辑。
-// 不伪造 X-Device-Token 等无法取得的客户端凭证（真实 token 走配置透传，见
-// backendHeaders 的设备令牌管线）；x-stainless-* 取 SDK 6.25.0 固定值。
+// 只用于模型请求。登录/刷新/额度接口由各自站点与接口函数处理。
+// 国内站对齐 Linux CLI 2.191.3：TuringShieldSDK 对 linux-x64 豁免，不发送
+// X-Device-Token；不伪造无法取得的客户端凭证（真实 token 走配置透传，见
+// backendHeaders 的设备令牌管线）。国际站维持桌面身份（也不带设备令牌头，hub #448）。
 func applyObservedDesktopHeaders(req *http.Request, prof *upstreamProfile, profile string) {
 	if !usesObservedDesktopHeaders(profile, prof) || req.Method != http.MethodPost || req.URL.Path != "/v2/chat/completions" {
 		return
 	}
 	for _, name := range []string{
-		"Origin", "Referer", "X-Client-ID", "X-Client-Version", "X-Refresh-Token",
+		"Origin", "Referer", "X-Client-ID", "X-Refresh-Token",
+		"X-Device-Token", "X-Device-Token-Error", "acp-connection-id", "X-Parent-Request-ID",
 		"X-No-Authorization", "X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info",
 		// hub 5.8.4 抓包实锤：官方桌面 chat 不带 X-Machine-ID / X-Session-ID
 		//（那两个是反馈上报/计费链路的头）。chat 带上反而是网关特征；
@@ -207,38 +211,67 @@ func applyObservedDesktopHeaders(req *http.Request, prof *upstreamProfile, profi
 	} {
 		req.Header.Del(name)
 	}
+	// fork：official 门控两站同时生效（intl 是 11140 风控主场，见 usesObservedDesktopHeaders）。
+	// 国内站采纳上游 v1.14.49 的官方 CLI 2.191.3 实抓契约（此前伪装无 X-Device-Token 的
+	// Windows 桌面端身份会在首次 200 后被上游异步风控吊销会话，issue44）；国际站维持
+	// hub 5.8.4 抓包的桌面身份。
 	identity := map[string]string{
-		"Accept":                      "application/json",
-		"X-Requested-With":            "XMLHttpRequest",
-		"x-stainless-arch":            "x64",
-		"x-stainless-lang":            "js",
-		"x-stainless-os":              "Windows",
-		"x-stainless-package-version": "6.25.0",
-		"x-stainless-retry-count":     "0",
-		"x-stainless-runtime":         "node",
-		"x-stainless-runtime-version": "v22.21.1",
-		"X-IDE-Type":                  "WorkBuddy",
-		"X-IDE-Name":                  "WorkBuddy",
-		"X-Private-Data":              "true",
-		"X-Codebuddy-Request":         "1",
-		"X-Agent-Intent":              "craft",
-		"X-Agent-Purpose":             "conversation",
-		"X-Agent-Type":                "main",
-		"X-Product":                   "SaaS",
+		"Accept":              "application/json",
+		"X-Requested-With":    "XMLHttpRequest",
+		"X-Codebuddy-Request": "1",
+		"X-Agent-Intent":      "craft",
+		"X-Agent-Runtime":     "other",
+		"X-Agent-Type":        "main",
+		"X-Agent-Core":        "agent-cli",
+		"X-Feature-Module":    "cli_local",
+		"X-Agent-Purpose":     "conversation",
+		"X-Product":           "SaaS",
 	}
 	if prof.Key == "cn" {
-		// 国内站维持 2026-10-21 实抓样本：5.8.3，无 Accept-Language（实抓未含），
-		// X-Domain 由凭据 auth.Domain 提供，不在此覆盖。
-		identity["User-Agent"] = observedDesktopUA
-		identity["X-IDE-Version"] = observedDesktopVerCN
+		// 国内站官方 Linux CLI 契约：x-stainless-* 取 CLI 2.191.3 捆绑 SDK 7.39.0 固定值；
+		// 实抓无 Accept-Language；X-Domain 由凭据 auth.Domain 提供，不在此覆盖。
+		for name, value := range map[string]string{
+			"User-Agent":                  observedCNCLIUA,
+			"x-stainless-arch":            "x64",
+			"x-stainless-lang":            "js",
+			"x-stainless-os":              "Linux",
+			"x-stainless-package-version": "7.39.0",
+			"x-stainless-retry-count":     "0",
+			"x-stainless-runtime":         "node",
+			"x-stainless-runtime-version": "v24.21.0",
+			"X-Client-Version":            observedCNCLIVersion,
+			"X-Client-Platform":           "linux",
+			"X-Client-Product":            "CodeBuddy",
+			"X-IDE-Type":                  "CLI",
+			"X-IDE-Name":                  "CLI",
+			"X-IDE-Version":               observedCNCLIVersion,
+			"X-Private-Data":              "false",
+		} {
+			identity[name] = value
+		}
 	} else {
-		// 国际站对齐 hub 5.8.4 抓包：UA 第二段 applicationName 是小写
-		// workbuddy-ai，XMLHttp 包装层带 Origin/Referer 与 Accept-Language: en-US。
-		identity["User-Agent"] = observedDesktopUAINTL
-		identity["X-IDE-Version"] = observedDesktopVerINTL
-		identity["Accept-Language"] = "en-US"
-		identity["Origin"] = prof.Origin
-		identity["Referer"] = prof.Origin + "/"
+		// 国际站对齐 hub 5.8.4 抓包：UA 第二段 applicationName 是小写 workbuddy-ai，
+		// XMLHttp 包装层带 Origin/Referer 与 Accept-Language: en-US；
+		// x-stainless-* 取桌面端 SDK 6.25.0 固定值。
+		for name, value := range map[string]string{
+			"User-Agent":                  observedDesktopUAINTL,
+			"x-stainless-arch":            "x64",
+			"x-stainless-lang":            "js",
+			"x-stainless-os":              "Windows",
+			"x-stainless-package-version": "6.25.0",
+			"x-stainless-retry-count":     "0",
+			"x-stainless-runtime":         "node",
+			"x-stainless-runtime-version": "v22.21.1",
+			"X-IDE-Type":                  "WorkBuddy",
+			"X-IDE-Name":                  "WorkBuddy",
+			"X-IDE-Version":               observedDesktopVerINTL,
+			"X-Private-Data":              "true",
+			"Accept-Language":             "en-US",
+			"Origin":                      prof.Origin,
+			"Referer":                     prof.Origin + "/",
+		} {
+			identity[name] = value
+		}
 	}
 	for name, value := range identity {
 		req.Header.Set(name, value)
@@ -255,6 +288,24 @@ func applyObservedDesktopHeaders(req *http.Request, prof *upstreamProfile, profi
 	message := strings.ReplaceAll(req.Header.Get(conversationMessageIDHeader), "-", "")
 	req.Header.Set(conversationMessageIDHeader, message)
 	req.Header.Set("X-Request-ID", message)
+	if turn := strings.ReplaceAll(req.Header.Get(conversationRequestIDHeader), "-", ""); turn != "" {
+		req.Header.Set(conversationRequestIDHeader, turn)
+		req.Header.Set("X-Root-Request-ID", turn)
+	}
+
+	if enterprise := req.Header.Get("X-Enterprise-Id"); enterprise != "" {
+		req.Header.Set("X-Tenant-Id", enterprise)
+	}
+	// 同一请求的各次尝试共享链路，每次发送使用独立 span。
+	h := prepareConversationContext(req, nil)
+	traceID := h.TraceID
+	spanID := strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	req.Header.Set("traceparent", "00-"+traceID+"-"+spanID+"-01")
+	req.Header.Set("b3", traceID+"-"+spanID+"-1")
+	req.Header.Set("X-B3-TraceId", traceID)
+	req.Header.Set("X-B3-SpanId", spanID)
+	req.Header.Set("X-B3-Sampled", "1")
+	req.Header.Set("X-Trace-ID", traceID)
 }
 
 func encodeModelRequest(raw []byte, profile string, prof *upstreamProfile) ([]byte, error) {
