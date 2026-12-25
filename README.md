@@ -2,6 +2,18 @@
 
 纯 Go、零 CGO 依赖的跨平台单二进制网关，支持国内站与国际站、多账号调度、OpenAI / Anthropic 协议及可选网页控制台。
 
+## Codex 在线模型目录
+
+`GET /v1/models` 返回标准 OpenAI `data` 列表。`GET /v1/codex/models` 返回 Codex 原生 `models` 目录。两份列表使用现有模型缓存和过滤规则，模型 ID 一致，禁用模型从两份列表隐藏。WorkBuddy 的 Codex 供应商应将 `model_catalog_url` 指向 `/v1/codex/models`。
+
+在 Codex 的 WorkBuddy 供应商配置中设置完整的目录 URL。例如，网关在本机使用默认端口时，填写 `model_catalog_url = "http://127.0.0.1:8317/v1/codex/models"`。
+
+## 用量统计
+
+总览按服务器查询时间汇总用量，未来时段留空，小时浮层显示完整日期和 UTC+8。小时、日、周、月均支持查询连续一年，含起止日期。全年按小时查询时，平年有 8,760 个时间点，闰年有 8,784 个。
+
+模型目录和用量统计已通过 Go 和 Node.js 回归测试。测试入口见[测试说明](tests/README.md)。本地 `Doc/` 用于记录施工过程和环境相关的验收结果。
+
 ## 快速开始
 
 基于腾讯 **CodeBuddy** 协议开发的**纯 Go、零 CGO 依赖、跨平台单二进制**本地 AI 代理网关。默认无 Web UI，全部通过命令行（CLI）完成登录、凭据续期与服务控制；可选开启网页管理台（`-webui`，见下文）。
