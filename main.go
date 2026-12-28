@@ -38,8 +38,8 @@ import (
 
 // fork：版本值不参与 CI 产物（release.yml 以 tag 经 -ldflags 注入 main.version），
 // 保持 var 供本地 -ldflags 注入（const 会使注入失效，见 MEMORY.md 发版约定）。
-// 上游 v1.14.47 起把 version 收进 const 块；fork 维持 var，值不随发版更新（真实版本=tag 注入）。
-var version = "1.29.38"
+// 上游 v1.14.51 起把 version 收进 const 块；fork 维持 var，值不随发版更新（真实版本=tag 注入）。
+var version = "1.29.42"
 
 const (
 	// 状态快照文件名：serve 后台周期写入，monitor 前台命令实时读取展示
@@ -529,6 +529,12 @@ func (p *upstreamProfile) dailyCheckinURL() string {
 	return p.Origin + "/v2/billing/meter/daily-checkin"
 }
 
+// checkinActivityStatusURL 是国际站签到活动状态查询地址（国内站单步领取，不使用该探测）。
+// 上游约定该探测路径没有 /v2 前缀，领取路径仍为 /v2/billing/meter/daily-checkin。
+func (p *upstreamProfile) checkinActivityStatusURL() string {
+	return p.Origin + "/billing/meter/checkin-activity-status"
+}
+
 // -----------------------------------------------------------------------------
 // 数据结构定义
 // -----------------------------------------------------------------------------
@@ -636,36 +642,38 @@ type Config struct {
 
 // Account 表示一个 CodeBuddy 账号凭据及其运行时状态。
 type Account struct {
-	Path             string                        // 凭据文件路径
-	Auth             *StoredAuth                   // 凭据内容（失效标记恢复时可能为 nil）
-	CooldownUntil    time.Time                     // 冷却截止时间（429 频率限制后自动屏蔽到该时间）
-	CooldownMsg      string                        // 触发冷却的原因/上游提示
-	RestrictedUntil  time.Time                     // 上游风控限制（11140）解除时间；只有真实成功一次才清除
-	RestrictedAt     time.Time                     // 首次命中风控限制的时刻
-	RestrictedMsg    string                        // 命中时的上游提示（截断落盘）
-	Disabled         bool                          // 授权失效（token 过期且无法刷新/已撤销）：禁止调度
-	AuthInvalid      bool                          // 上游明确判定刷新令牌已撤销：登录失效，优先级高于其他账号状态
-	DisabledReason   string                        // 失效原因，用于控制台展示
-	Nickname         string                        // 失效标记持久化字段：昵称（Auth 为 nil 时使用）
-	UID              string                        // 失效标记持久化字段：UID
-	Edition          string                        // 站点标识（cn/intl）：失效标记恢复时 Auth 为 nil 也可见
-	QuotaTotal       float64                       // 最近一次额度查询返回的周期总额度
-	QuotaUsed        float64                       // 最近一次额度查询返回的已用额度
-	QuotaRemaining   float64                       // 最近一次额度查询返回的剩余额度
-	QuotaExpiresAt   int64                         // 当前有效权益最早截止时间；未知为0
-	IsPaidUser       bool                          // 是否为付费用户（上游 IsPaidUser 原值）
-	PlanLabel        string                        // 官方套餐名称或已知套餐短名称
-	PlanCheckedAt    int64                         // 最近成功校验权益的时间；旧快照为0
-	PlanStale        bool                          // 最近查询失败，展示时标记旧结果
-	QuotaKnown       bool                          // 是否已成功获取过额度
-	QuotaExhausted   bool                          // 已确认额度为 0；额度扫描发现恢复后自动解除
-	QuotaUnlimited   bool                          // 企业版 limitNum=-1：分配额度不限，禁止按 0 余额阻断
-	ModelStates      map[string]*modelRuntimeState // 按模型隔离的成本、限流和额度阻断状态
-	inFlight         map[uint64]inFlightReserve    // 在途预留：reqID → 预留 credit（运行时，不入盘）
-	reqWindow        map[uint64]bool               // 派发时窗口状态：reqID → 是否窗口内发出（记账分域依据，运行时，不入盘）
-	fingerprint      string                        // 凭据文件变更指纹（mtime+size，凭据热加载用）
-	lock             sync.RWMutex                  // 凭据维护写锁；模型发送共享读锁，并发数由 concurrent 控制
-	refreshRound     uint64                        // 由 lock 保护，同一轮并发 401 共享续期结果	// 续期失败计数（仅内存，重启清零）：单次失败可能是上游抖动，连续失败才判定登录态失效。
+	Path            string                        // 凭据文件路径
+	Auth            *StoredAuth                   // 凭据内容（失效标记恢复时可能为 nil）
+	CooldownUntil   time.Time                     // 冷却截止时间（429 频率限制后自动屏蔽到该时间）
+	CooldownMsg     string                        // 触发冷却的原因/上游提示
+	RestrictedUntil time.Time                     // 上游风控限制（11140）解除时间；只有真实成功一次才清除
+	RestrictedAt    time.Time                     // 首次命中风控限制的时刻
+	RestrictedMsg   string                        // 命中时的上游提示（截断落盘）
+	Disabled        bool                          // 授权失效（token 过期且无法刷新/已撤销）：禁止调度
+	AuthInvalid     bool                          // 上游明确判定刷新令牌已撤销：登录失效，优先级高于其他账号状态
+	DisabledReason  string                        // 失效原因，用于控制台展示
+	Nickname        string                        // 失效标记持久化字段：昵称（Auth 为 nil 时使用）
+	UID             string                        // 失效标记持久化字段：UID
+	Edition         string                        // 站点标识（cn/intl）：失效标记恢复时 Auth 为 nil 也可见
+	QuotaTotal      float64                       // 最近一次额度查询返回的周期总额度
+	QuotaUsed       float64                       // 最近一次额度查询返回的已用额度
+	QuotaRemaining  float64                       // 最近一次额度查询返回的剩余额度
+	QuotaExpiresAt  int64                         // 当前有效权益最早截止时间；未知为0
+	IsPaidUser      bool                          // 是否为付费用户（上游 IsPaidUser 原值）
+	PlanLabel       string                        // 官方套餐名称或已知套餐短名称
+	PlanCheckedAt   int64                         // 最近成功校验权益的时间；旧快照为0
+	PlanStale       bool                          // 最近查询失败，展示时标记旧结果
+	QuotaKnown      bool                          // 是否已成功获取过额度
+	QuotaExhausted  bool                          // 已确认额度为 0；额度扫描发现恢复后自动解除
+	QuotaUnlimited  bool                          // 企业版 limitNum=-1：分配额度不限，禁止按 0 余额阻断
+	ModelStates     map[string]*modelRuntimeState // 按模型隔离的成本、限流和额度阻断状态
+	inFlight        map[uint64]inFlightReserve    // 在途预留：reqID → 预留 credit（运行时，不入盘）
+	reqWindow       map[uint64]bool               // 派发时窗口状态：reqID → 是否窗口内发出（记账分域依据，运行时，不入盘）
+	fingerprint     string                        // 凭据文件变更指纹（mtime+size，凭据热加载用）
+	lock            sync.RWMutex                  // 凭据维护写锁；模型发送共享读锁，并发数由 concurrent 控制
+	refreshRound    uint64                        // 由 lock 保护，同一轮并发 401 共享续期结果
+
+	creditSinceQuota float64 // 额度查询后累计的实际消费，仅供调度估算（上游 v1.14.50）
 	RefreshFailCount int
 	LastRefreshError string
 }
@@ -1524,6 +1532,7 @@ func reloadAccountsResult(trace string) (bool, error) {
 		existing.CooldownMsg = ""
 		// 风控限制（11140）不因凭据更新而清除：解封只能由真实成功一次或手动确认触发。
 		existing.QuotaKnown = false
+		existing.creditSinceQuota = 0
 		existing.QuotaExhausted = false
 		existing.QuotaUnlimited = false
 		existing.ModelStates = nil
@@ -1660,6 +1669,38 @@ func siteIsFreeNowLocked(site string, states map[string]siteState) bool {
 	return st.isFreeNow()
 }
 
+// 调度余额不修改额度快照，未知余额最后使用（上游 v1.14.50 余额优先）。
+func schedulingBalanceLocked(acc *Account) float64 {
+	if acc.QuotaUnlimited {
+		return math.Inf(1)
+	}
+	if !acc.QuotaKnown {
+		return -1
+	}
+	return math.Max(0, acc.QuotaRemaining-acc.creditSinceQuota)
+}
+
+// siteIsPaidForModel 对齐上游 v1.14.50 的 paidSites 口径：
+// 站点被目录/探测确认为付费，或该账号该模型已学习为 paid，则按调度余额优先。
+func hasFreeNowSite(states map[string]siteState) bool {
+	for _, st := range states {
+		if st.isFreeNow() {
+			return true
+		}
+	}
+	return false
+}
+
+func siteIsPaidForModel(site string, model string, states map[string]siteState, acc *Account) bool {
+	if st, ok := states[site]; ok && !st.isFreeNow() && st != siteForbidden {
+		return true
+	}
+	if state := acc.ModelStates[normalizeModelName(model)]; state != nil && state.CostClass == modelCostPaid {
+		return true
+	}
+	return siteKnownPaid(site, model)
+}
+
 // nextAccountForModel 按「免费耗尽账号优先 → 有余额账号 → 零余额未知模型受控探测」选号。
 func nextAccountForModel(model string, attempted map[*Account]bool, reqID uint64) (*Account, accountSelectionKind, error) {
 	return nextAccountForModelForSession(model, attempted, reqID, "")
@@ -1719,6 +1760,8 @@ func nextAccountForModelForSession(model string, attempted map[*Account]bool, re
 
 	pick := func(siteFilter func(string) bool) (*Account, accountSelectionKind, bool) {
 		for _, wanted := range []accountSelectionKind{selectionFreeExhausted, selectionNormal, selectionProbeExhausted} {
+			var chosen *Account
+			chosenIdx := -1
 			for i := 0; i < len(orderedAccounts); i++ {
 				idx := (startIdx + i) % len(orderedAccounts)
 				acc := orderedAccounts[idx]
@@ -1754,20 +1797,37 @@ func nextAccountForModelForSession(model string, attempted map[*Account]bool, re
 				if !guardMinBalance(acc, model) {
 					continue
 				}
-				// v6.1：在途预留（并发烧穿护栏）：已在途请求按预留额记账，
-				// 避免「选号时余额够、请求过程中被烧穿」（2026-09-29 事故）
-				// 窗口豁免（2026-10-21）：站点处于免费时段（siteAllowed/siteInWindow）时
-				// 免预留，否则限免模型会因 priceUnknown×10 预留死锁在 503
-				// （目录价超上限 → 学不到免费 → 永久拒绝 → 永远拿不到 usage）。
+				// v6.1：在途预留（并发烧穿护栏）
 				if !reserveInFlightLocked(acc, reqID, model, siteIsFreeNowLocked(accSiteLocked(acc), routingStates)) {
+					continue
+				}
+				// 上游 v1.14.50：正常调度的收费候选按调度余额优先，其余维持原轮询。
+				// 收费/免费轮序仍由外层 siteFilter 决定；此处只改变同轮内候选的挑选顺序。
+				if wanted == selectionNormal &&
+					siteIsPaidForModel(accSiteLocked(acc), model, routingStates, acc) {
+					// 价格未知但账户已知付费时，按上游口径仍属收费候选（与 paidSites 一致）。
+					if chosen == nil || schedulingBalanceLocked(acc) > schedulingBalanceLocked(chosen) {
+						chosen = acc
+						chosenIdx = idx
+					}
 					continue
 				}
 				if kind == selectionProbeExhausted {
 					modelStateLocked(acc, model).NextProbeAt = now.Add(modelProbeDelay)
 				}
-				rrIndex = (idx + 1) % len(accounts)
+				rrIndex = (idx + 1) % len(orderedAccounts)
 				accountAffinityBind(sessionKey, acc, now)
 				return acc, kind, true
+			}
+			// 收费候选按余额择优返回（在途预留已按选中账号记账，无需再次预留）。
+			if chosen != nil {
+				acc := chosen
+				if wanted == selectionProbeExhausted {
+					modelStateLocked(acc, model).NextProbeAt = now.Add(modelProbeDelay)
+				}
+				rrIndex = (chosenIdx + 1) % len(orderedAccounts)
+				accountAffinityBind(sessionKey, acc, now)
+				return acc, wanted, true
 			}
 		}
 		return nil, "", false
@@ -1795,7 +1855,13 @@ func nextAccountForModelForSession(model string, attempted map[*Account]bool, re
 		log.Printf("[FreeSite] 模型 %s 的免费站点账号当前均不可用，回退到其余站点代偿", model)
 	}
 	// 轮2：其余 FREE_NOW 站点（v6：取代原 pick(nil) 全池兜底，FORBIDDEN 已在 pick 内穿透）
-	if acc, kind, ok := pick(freeNow); ok {
+	if acc, kind, ok := pick(func(site string) bool {
+		if freeNow(site) {
+			return true
+		}
+		// 所有站点都非 FREE_NOW（无免费站）时，保持上游 pick(nil) 的全池余额优先语义。
+		return !hasFreeNowSite(routingStates)
+	}); ok {
 		return acc, kind, nil
 	}
 	// 轮3：BUDGETED 破例（按实际 credit 累计，见 observeModelCredit 的 consumeBudget）
@@ -2529,13 +2595,14 @@ func doRefreshToken(sa *StoredAuth) error {
 	if sa == nil || sa.Auth.RefreshToken == "" {
 		return fmt.Errorf("无法刷新：缺少 RefreshToken")
 	}
-	if _, err := refreshTokenPayload(sa); err != nil {
+	_, observedExpiry, err := refreshTokenPayload(sa)
+	if err != nil {
 		return err
 	}
 	if err := saveAuth(sa); err != nil {
 		return fmt.Errorf("写回凭据失败: %w", err)
 	}
-	log.Printf("[Auth] Token 刷新成功！新过期时间: %s", formatDisplayTime(time.Unix(sa.Auth.ExpiresAt, 0)))
+	log.Printf("[Auth] Token 刷新成功！新过期时间: %s", observedExpiryText(observedExpiry))
 	return nil
 }
 
@@ -2580,7 +2647,7 @@ func refreshAccountTokenLocked(acc *Account, reason, trace string) error {
 
 	log.Printf("[Auth] traceId=%s 账号 %s 开始刷新 Token，触发方式=%s，站点=%s，刷新前访问令牌过期时间=%s",
 		trace, path, reason, profileForEdition(refreshed.Edition).Label, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"))
-	status, err := refreshTokenPayload(&refreshed)
+	status, newExpiresAt, err := refreshTokenPayload(&refreshed)
 	if err != nil {
 		accountMu.Lock()
 		replaced := acc.Auth != original
@@ -2643,14 +2710,10 @@ func refreshAccountTokenLocked(acc *Account, reason, trace string) error {
 		acc.LastRefreshError = ""
 	}
 	accountMu.Unlock()
-	newExpiresAt := refreshed.Auth.ExpiresAt
-	if oldExpiresAt > 0 && newExpiresAt <= oldExpiresAt {
-		// 刷新成功但访问令牌期限没有顺延：该账号可能已接近上游的登录态上限。
-		log.Printf("[Auth] 账号 %s 刷新成功但访问令牌期限未顺延（%s -> %s），该账号可能已接近登录态上限，建议留意是否需要重新登录",
-			path, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"), time.Unix(newExpiresAt, 0).Format("2006-01-02 15:04:05"))
-	}
-	log.Printf("[Auth] traceId=%s 账号 %s Token 刷新成功，访问令牌过期时间由 %s 更新为 %s，触发方式=%s，凭据已安全写回",
-		trace, path, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"), time.Unix(newExpiresAt, 0).Format("2006-01-02 15:04:05"), reason)
+	log.Printf("[Auth] traceId=%s 账号 %s Token 刷新成功，访问令牌过期时间由 %s 更新为 %s，触发方式=%s，凭据已安全写回，访问期限=%s，刷新期限=%s",
+		trace, path, observedExpiryText(oldExpiresAt), observedExpiryText(newExpiresAt), reason,
+		expiryChange(oldTokens.AccessToken, oldExpiresAt, refreshed.Auth.AccessToken, newExpiresAt),
+		expiryChange(oldTokens.RefreshToken, oldTokens.RefreshExpiresAt, refreshed.Auth.RefreshToken, refreshed.Auth.RefreshExpiresAt))
 	writeStatusSnapshot()
 	return nil
 }
@@ -2667,7 +2730,8 @@ func recordRefreshFailure(acc *Account, summary string) int {
 // refreshTokenPayload 调用上游刷新接口并更新内存中的令牌字段（不落盘）。
 // 按凭据文件中的 edition 路由到对应站点（国内站/国际站）的刷新接口。
 // 返回上游 HTTP 状态码（成功或失败时均为实际状态；网络错误为 0）。
-func refreshTokenPayload(sa *StoredAuth) (int, error) {
+// 第二个返回值仅表示本次获得的访问期限，0 表示未知，旧调度时间仍保留。
+func refreshTokenPayload(sa *StoredAuth) (int, int64, error) {
 	registerCredentialSecrets(sa)
 	prof := profileForEdition(sa.Edition)
 	var body io.Reader
@@ -2710,25 +2774,32 @@ func refreshTokenPayload(sa *StoredAuth) (int, error) {
 
 	data, status, err := doJSON(cfg.HttpClient, http.MethodPost, prof.tokenRefreshURL(), headers, body)
 	if err != nil {
-		return status, fmt.Errorf("上游刷新拒绝 (HTTP %d): %w", status, err)
+		return status, 0, fmt.Errorf("上游刷新拒绝 (HTTP %d): %w", status, err)
 	}
 	var tok tokenData
 	if err := json.Unmarshal(data, &tok); err != nil || tok.AccessToken == "" {
-		return status, fmt.Errorf("解析新 Token 失败: %w", err)
+		return status, 0, fmt.Errorf("解析新 Token 失败: %w", err)
 	}
 	registerSecrets(tok.AccessToken, tok.RefreshToken)
 
 	now := time.Now()
 	sa.Auth.AccessToken = tok.AccessToken
+	refreshRotated := tok.RefreshToken != "" && tok.RefreshToken != sa.Auth.RefreshToken
 	if tok.RefreshToken != "" {
 		sa.Auth.RefreshToken = tok.RefreshToken
 	}
 	if tok.Domain != "" {
 		sa.Auth.Domain = tok.Domain
 	}
-	// 接口未返回 expiresIn 时保留旧过期时间（preserveExpiry），避免刷新风暴。
+	// 缺少相对期限时，使用新令牌的 exp 辅助调度，不能据此代替上游鉴权。
+	var observedExpiry int64
 	if tok.ExpiresIn > 0 {
-		sa.Auth.ExpiresAt = now.Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+		observedExpiry = now.Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	} else if exp, ok := jwtExpiry(tok.AccessToken); ok {
+		observedExpiry = exp.Unix()
+	}
+	if observedExpiry > 0 {
+		sa.Auth.ExpiresAt = observedExpiry
 	}
 	// 刷新令牌到期时间：优先用接口返回的 refreshExpiresIn；接口没给时，
 	// 从当前刷新令牌未验签的令牌声明读取，避免在界面上显示成未知。
@@ -2736,9 +2807,11 @@ func refreshTokenPayload(sa *StoredAuth) (int, error) {
 		sa.Auth.RefreshExpiresAt = now.Add(time.Duration(tok.RefreshExpiresIn) * time.Second).Unix()
 	} else if exp, ok := jwtExpiry(sa.Auth.RefreshToken); ok {
 		sa.Auth.RefreshExpiresAt = exp.Unix()
+	} else if refreshRotated {
+		sa.Auth.RefreshExpiresAt = 0
 	}
 	sa.Auth.LastRefreshTime = now.Unix()
-	return status, nil
+	return status, observedExpiry, nil
 }
 
 func parseQuotaCapacity(value string) (float64, error) {
@@ -2865,6 +2938,7 @@ func applyQuotaObservation(acc *Account, total, used, remaining float64, unlimit
 	acc.QuotaTotal = total
 	acc.QuotaUsed = used
 	acc.QuotaRemaining = remaining
+	acc.creditSinceQuota = 0
 	acc.QuotaUnlimited = unlimited
 	acc.IsPaidUser = paid
 	if planOK {
@@ -3017,19 +3091,13 @@ func observeModelCredit(r *http.Request, acc *Account, model string, usage map[s
 		state.QuotaBlocked = false
 	} else {
 		state.CostClass = modelCostPaid
+		if acc.QuotaKnown && !acc.QuotaUnlimited {
+			acc.creditSinceQuota += credit
+		}
 	}
 	state.ObservedAt = time.Now()
-	// 实时扣减额度：额度扫描间隔内并发请求会把额度烧穿而选号侧仍看到旧值，
-	// 这里按实际扣费先行扣减，让静态保底与在途预留都基于最新额度（扫描时以真值校准）。
-	if credit > 0 && acc.QuotaKnown {
-		acc.QuotaRemaining -= credit
-		if acc.QuotaRemaining < 0 {
-			acc.QuotaRemaining = 0
-		}
-		if acc.QuotaRemaining <= 0 {
-			acc.QuotaExhausted = true
-		}
-	}
+	// 上游 v1.14.50：额度快照不直接扣减，改由 creditSinceQuota 累计消费供调度估算，
+	// 保底与在途预留基于 schedulingBalanceLocked 计算，扫描时以真值校准。
 	quotaExhausted := acc.QuotaExhausted
 	path := acc.Path
 	site := acc.Profile().Key

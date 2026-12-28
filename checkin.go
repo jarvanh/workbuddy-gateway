@@ -100,12 +100,15 @@ func randomCheckinOffset(window time.Duration) (time.Duration, error) {
 	return time.Duration(n.Int64()) * time.Second, nil
 }
 
+// checkinWindows 是国内外个人账号共用的签到时间窗口：始终按北京时间 UTC+8 计算，
+// 不读取服务器本地时区，也不按账号所属站点切换时区。
 func checkinWindows(now time.Time) (time.Time, time.Time, time.Time) {
 	n := now.In(checkinZone)
 	start := time.Date(n.Year(), n.Month(), n.Day(), 8, 0, 0, 0, checkinZone)
 	return start, start.Add(90 * time.Minute), start.Add(2 * time.Hour)
 }
 
+// checkinDay 统一返回北京时间的自然日；国内站与国际站账号共用同一口径。
 func checkinDay(now time.Time) string { return now.In(checkinZone).Format("2006-01-02") }
 
 // Caller holds accountMu. Stable across credential refresh/rename when UID exists.
@@ -123,8 +126,7 @@ func checkinTargetLocked(acc *Account) checkinTarget {
 		identity = "file:" + filepath.Clean(absolute)
 	}
 	digest := sha256.Sum256([]byte(acc.Profile().Key + ":" + identity))
-	profileKey := acc.Profile().Key
-	supported := strings.TrimSpace(enterprise) == "" && (profileKey == profileCN.Key || profileKey == "intl")
+	supported := (acc.Profile().Key == profileCN.Key || acc.Profile().Key == profileINTL.Key) && strings.TrimSpace(enterprise) == ""
 	return checkinTarget{key: hex.EncodeToString(digest[:]), account: acc, supported: supported,
 		eligible: supported && !acc.Disabled && !proxyPausedForAccount(acc) && !acc.RestrictedUntil.After(time.Now()) && acc.Auth != nil && acc.Auth.Auth.AccessToken != ""}
 }
@@ -503,7 +505,10 @@ func (s *dailyCheckinScheduler) runJob(ctx context.Context, job checkinJob) {
 		// collapse the one-minute gap between actual requests.
 		s.doc.LastStartupAt = max(s.doc.LastStartupAt, now.UnixMilli())
 	}
-	if err == nil && (result == "ok" || result == "already") {
+	if err == nil && result == "inactive" {
+		// 国际站活动未开放时没有发送领取请求，记为未签而不是失败，也不进入失败重试。
+		p.Status, p.Message, status = "missed", "签到活动未开启，今日未领取", "skipped"
+	} else if err == nil && (result == "ok" || result == "already") {
 		p.Status, p.Message, status = "success", "北京时间今天已签到", "success"
 	} else {
 		p.Status, p.Message = "failed", safeCheckinFailure(err)
@@ -652,6 +657,14 @@ func safeCheckinFailure(err error) string {
 	if errors.As(err, &known) {
 		return known.Error()
 	}
+	var protocol checkinProtocolError
+	if errors.As(err, &protocol) {
+		return protocol.Error()
+	}
+	var pending checkinPendingError
+	if errors.As(err, &pending) {
+		return pending.Error()
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "签到请求超时或已超过执行窗口"
 	}
@@ -685,7 +698,7 @@ func checkinAccountWithTrace(ctx context.Context, acc *Account, trace string) (s
 	}
 	if !target.eligible {
 		result := "skipped"
-		if prof.Key != profileCN.Key && prof.Key != "intl" {
+		if prof.Key != profileCN.Key && prof.Key != profileINTL.Key {
 			result = "global_skipped"
 		} else if auth.Account.EnterpriseID != "" {
 			result = "enterprise_skipped"
@@ -694,9 +707,12 @@ func checkinAccountWithTrace(ctx context.Context, acc *Account, trace string) (s
 		return result, nil
 	}
 
-	// 国际站：daily-checkin 接口不计入活跃，必须跑一次 ACP 会话。
-	if prof.Key != profileCN.Key {
-		return checkinIntlWithTrace(ctx, &auth, &prof, path, target.key, trace)
+	// 国际站：上游 v1.14.51 改为「活动状态探测 + 条件领取」两步契约。
+	if prof.Key == profileINTL.Key {
+		if !intlCheckinEnabled {
+			return "global_skipped", nil
+		}
+		return checkinIntlAccountWithTrace(ctx, &prof, &auth, path, target.key, trace)
 	}
 	if !cnCheckinEnabled {
 		return "global_skipped", nil
@@ -839,27 +855,4 @@ func sendCheckinNotify(site, path, trace, result string, resultErr error, follow
 		Body:  strings.Join(lines, "\n"),
 		HTML:  sb.String(),
 	})
-}
-
-func checkinIntlWithTrace(ctx context.Context, auth *StoredAuth, prof *upstreamProfile, path, targetKey, trace string) (string, error) {
-	if !intlCheckinEnabled {
-		return "global_skipped", nil
-	}
-	if intlCheckinAlreadyDone(path) {
-		log.Printf("[每日签到] traceId=%s 阶段=国际站去重 结果=跳过 说明=今日已成功跑过 ACP 会话，不重复消耗额度", trace)
-		return "already", nil
-	}
-	actx, cancel := context.WithTimeout(ctx, acpTurnTimeout+30*time.Second)
-	defer cancel()
-	log.Printf("[每日签到] traceId=%s 阶段=国际站活跃 方法=ACP 账号标识=%s 模型=%s", trace, targetKey[:12], acpDailyChatModel)
-	turn := runIntlDailyChat(actx, auth, prof)
-	if turn.OK {
-		markIntlCheckinDone(path)
-		log.Printf("[每日签到] traceId=%s 阶段=国际站活跃 结果=成功 输出=%d段/%d次更新 耗时=%dms", trace, turn.Chunks, turn.Updates, turn.ElapsedMS)
-		sendCheckinNotify("国际站", path, trace, "ok", nil, nil)
-		return "ok", nil
-	}
-	log.Printf("[每日签到] traceId=%s 阶段=国际站活跃 结果=失败 原因=%s", trace, turn.Error)
-	sendCheckinNotify("国际站", path, trace, "failed", errors.New(turn.Error), nil)
-	return "failed", errors.New(turn.Error)
 }

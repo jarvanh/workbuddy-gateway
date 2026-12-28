@@ -608,22 +608,24 @@ func TestNextDailyCheckinUTC8(t *testing.T) {
 	}
 }
 
-// 国内站与国际站账号都会自动签到（可在 config.json checkin 段分别关闭）。
-func TestCheckinAccountCNAndIntl(t *testing.T) {
+// 国内站与国际站个人账号都会自动签到（fork 语义：国际站走 ACP 会话，可在 config.json checkin 段分别关闭）。
+func TestCheckinAccountPersonalCNAndIntl(t *testing.T) {
 	travelSeedFlags(t, true, false, true) // 关闭旅行，专注验证签到行为
 
 	var checkinCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v2/billing/meter/daily-checkin" {
-			// 国际站已改为走 ACP 会话链路（不再打 daily-checkin），
-			// 这里放行其他路径，仅统计 daily-checkin 命中次数。
+			// 国际站走 ACP 会话链路（不再打 daily-checkin），放行其他路径。
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"id":"conv-1","status":"completed"}}`))
 			return
 		}
 		checkinCalls++
 		if r.Header.Get("Authorization") != "Bearer test-access" {
-			t.Errorf("missing checkin auth headers")
+			t.Errorf("unexpected authorization %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("X-User-Id") == "" {
+			t.Errorf("missing X-User-Id")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{}}`))
@@ -647,10 +649,10 @@ func TestCheckinAccountCNAndIntl(t *testing.T) {
 		t.Fatalf("cn checkin result=%q calls=%d err=%v", result, checkinCalls, err)
 	}
 
-	// 国际站不再走 daily-checkin：上游根本不认该接口的 intl 调用，旧实现只会拿到
+	// 国际站不再走 daily-checkin：上游不认该接口的 intl 调用，旧实现只会拿到
 	// 「已签到」文案被 isAlreadyCheckedIn 误判为幂等成功（实测 5 天 0 次真签到）。
-	// 现在 intl 改走 ACP 真实会话，由 acp_test.go 的 TestCheckinIntlRunsACPConversation 覆盖；
-	// 这里只需确认它不再打 daily-checkin。
+	// 国际站改走 ACP 真实会话，由 acp_test.go / checkin_intl_test.go 覆盖；
+	// 这里只确认它不再打 daily-checkin。
 	intl := travelSeedAccount(t, "intl")
 	before := checkinCalls
 	_, _ = checkinAccount(context.Background(), intl)
@@ -1346,6 +1348,10 @@ func TestFormatQuotaRoundsToTwoDecimals(t *testing.T) {
 		4566:               "4566",
 		72.01999992:        "72.02",
 		4493.9800000800005: "4493.98",
+		1071.5899998999998: "1071.59",
+		1028.4100001000002: "1028.41",
+		949.30999974:       "949.31",
+		1250.69000026:      "1250.69",
 		0.001:              "0",
 	}
 	for input, want := range cases {

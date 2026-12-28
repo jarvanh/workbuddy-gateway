@@ -199,6 +199,15 @@ func TestAutoDiscoveryAppliesExistingAbsoluteLoginMarker(t *testing.T) {
 
 func TestCredentialReloadDeduplicatesLogsWithoutDelayingRecovery(t *testing.T) {
 	isolateAdminFeatures(t)
+	accountMu.Lock()
+	previousFailures := reloadParseFailures
+	reloadParseFailures = nil
+	accountMu.Unlock()
+	t.Cleanup(func() {
+		accountMu.Lock()
+		reloadParseFailures = previousFailures
+		accountMu.Unlock()
+	})
 	cfg.AuthExplicit, cfg.AuthDir = false, ""
 	// 该测试只验证单个凭据从坏文件到可解析再到坏文件的重试状态；
 	// 清空前序测试留下的全局账号池，避免无关账号删除被计入 changed。
