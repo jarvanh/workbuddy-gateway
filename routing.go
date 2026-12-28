@@ -1156,6 +1156,109 @@ func sortedAccounts(in []*Account) []*Account {
 	return out
 }
 
+// -----------------------------------------------------------------------------
+// 账号维度：仅使用快过期积分（credit.onlyExpiring）
+// -----------------------------------------------------------------------------
+
+// creditFileConfig 「仅使用快过期积分」配置（config.json credit 段）。
+// 与 trae2api 的 credit.only_expiring 同名能力对齐：开启后，会真实消耗积分的
+// 选号只允许「权益快过期」的账号。默认关闭，行为与旧版完全一致。
+type creditFileConfig struct {
+	// OnlyExpiring 开启后，收费/价格未知模型的正常调度与带余额探测（价格探测、
+	// warmup 窗口触发）只选最早有效权益截止时间（QuotaExpiresAt）落在
+	// now..now+expiringDays 内的账号；已学习为免费的模型请求与零余额探测
+	// 不消耗积分，不受限；企业不限量账号（limitNum=-1）同样豁免。
+	OnlyExpiring bool `json:"onlyExpiring"`
+	// ExpiringDays 快过期窗口（天）。省略/非法/<=0 回落默认 7。
+	ExpiringDays int `json:"expiringDays"`
+}
+
+// creditExpiringWindowDefault 快过期窗口默认 7 天。
+const creditExpiringWindowDefault = 7 * 24 * time.Hour
+
+var (
+	creditPolicyMu       sync.RWMutex
+	creditOnlyExpiringOn bool
+	creditExpiringWindow = creditExpiringWindowDefault
+)
+
+func creditExpiringWindowDuration() time.Duration {
+	creditPolicyMu.RLock()
+	defer creditPolicyMu.RUnlock()
+	return creditExpiringWindow
+}
+
+// setCreditPolicy 装载 credit 段；缺省/非法字段回落默认值，配置笔误不阻断启动。
+// 冷启动与热加载共用：config.json 修改后无需重启即生效。
+func setCreditPolicy(c creditFileConfig) {
+	days := 7
+	if c.ExpiringDays > 0 {
+		days = c.ExpiringDays
+	}
+	c.ExpiringDays = days
+	creditPolicyMu.Lock()
+	creditOnlyExpiringOn = c.OnlyExpiring
+	creditExpiringWindow = time.Duration(days) * 24 * time.Hour
+	creditPolicyMu.Unlock()
+	if c.OnlyExpiring {
+		log.Printf("[积分策略] 仅使用快过期积分=开启 窗口=%d天 说明=收费/未知模型与带余额探测只选窗口内权益；免费模型、零余额探测与企业不限量账号不受限；站点窗口内无账号时整体放行保可用", days)
+	} else {
+		log.Printf("[积分策略] 仅使用快过期积分=关闭（默认），调度行为不变")
+	}
+}
+
+func creditOnlyExpiringEnabled() bool {
+	creditPolicyMu.RLock()
+	defer creditPolicyMu.RUnlock()
+	return creditOnlyExpiringOn
+}
+
+// creditExpiringMemberLocked 判断账号权益是否落在快过期窗口内（调用方持有 accountMu）。
+// 未探测（QuotaExpiresAt=0）或已过期的不算快过期。
+func creditExpiringMemberLocked(acc *Account, now time.Time) bool {
+	if acc == nil || acc.QuotaExpiresAt <= 0 || acc.QuotaExpiresAt < now.Unix() {
+		return false
+	}
+	return acc.QuotaExpiresAt <= now.Add(creditExpiringWindowDuration()).Unix()
+}
+
+// creditAnyInWindowLocked 指定站点（空 = 不限站点）是否存在落在快过期窗口内的
+// 账号（调用方持有 accountMu）。
+func creditAnyInWindowLocked(site string, now time.Time) bool {
+	for _, acc := range accounts {
+		if acc != nil && (site == "" || accSiteLocked(acc) == site) && creditExpiringMemberLocked(acc, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// creditGateBlocksLocked 「仅使用快过期积分」的请求选号闸（调用方持有 accountMu）。
+// 只约束会真实消耗积分的组合：收费/价格未知模型的正常调度。已学习为免费的
+// 模型请求、零余额探测（免费耗尽/待探测轮）与企业不限量账号不受限。
+// 同站点窗口内没有任何账号时整体放行：权益多为月度周期，大部分时间无人落窗，
+// 此时保可用优先，不把整池打成 503。
+func creditGateBlocksLocked(acc *Account, model string, kind accountSelectionKind, now time.Time) bool {
+	if kind != selectionNormal || !creditOnlyExpiringEnabled() {
+		return false
+	}
+	if acc == nil || acc.QuotaUnlimited {
+		return false
+	}
+	if st := acc.ModelStates[normalizeModelName(model)]; st != nil && st.CostClass == modelCostFree {
+		return false
+	}
+	if !creditAnyInWindowLocked(accSiteLocked(acc), now) {
+		return false
+	}
+	return !creditExpiringMemberLocked(acc, now)
+}
+
+// creditProbeRestricted 带余额探测（真实扣费）是否受快过期窗口约束（调用方持有 accountMu）。
+func creditProbeRestricted(site string, now time.Time) bool {
+	return creditOnlyExpiringEnabled() && creditAnyInWindowLocked(site, now)
+}
+
 // accountSite 返回账号所属站点 key，避免依赖外部锁。
 func accountSite(acc *Account) string {
 	if acc == nil || acc.Auth == nil {

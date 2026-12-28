@@ -161,6 +161,8 @@ type runtimeFileConfig struct {
 	} `json:"models"`
 	// Routing 段可选：v6 价格驱动路由（站点五态/价格闸/保底/预算）。缺失字段回落默认值。
 	Routing routingConfig `json:"routing"`
+	// Credit 段可选：仅使用快过期积分（默认关闭）。缺失字段回落默认值。
+	Credit creditFileConfig `json:"credit"`
 	// Notify 段可选：事件告警（冷却/模型冷却/无可用账号）。默认关闭，不影响现有行为。
 	Notify notifyConfig `json:"notify"`
 	// Log 段可选：日志目录与保留策略。

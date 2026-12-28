@@ -1687,6 +1687,7 @@ func nextAccountForModelForSession(model string, attempted map[*Account]bool, re
 	if len(accounts) == 0 {
 		return nil, "", fmt.Errorf("账号池为空")
 	}
+	creditBlocked := 0
 	allowed := 0
 	for _, acc := range accounts {
 		if ok, _ := modelAccountAllowed(model, acc, accounts); ok {
@@ -1740,6 +1741,13 @@ func nextAccountForModelForSession(model string, attempted map[*Account]bool, re
 				}
 				kind, ok := usableForModelLocked(acc, model, now)
 				if !ok || kind != wanted {
+					continue
+				}
+				// 仅使用快过期积分（credit.onlyExpiring）：收费/未知模型的正常调度
+				// 只选窗口内权益账号；免费模型、零余额探测与企业不限量账号不受限，
+				// 同站点窗口内无账号时整体放行（保可用优先）。
+				if creditGateBlocksLocked(acc, model, kind, now) {
+					creditBlocked++
 					continue
 				}
 				// v6：保底余额（账号安全闸，优先于预算破例；拦截即零消耗不扣预算）
@@ -1796,6 +1804,7 @@ func nextAccountForModelForSession(model string, attempted map[*Account]bool, re
 	}
 
 	disabled, accountCooling, restricted, modelCooling, quotaBlocked, probeWaiting, policyBlocked := 0, 0, 0, 0, 0, 0, 0
+	creditBlocked = 0
 	earliest := time.Time{}
 	for _, acc := range accounts {
 		if ok, _ := modelAccountAllowed(model, acc, accounts); !ok {
@@ -1836,6 +1845,9 @@ func nextAccountForModelForSession(model string, attempted map[*Account]bool, re
 		}
 	}
 	msg := fmt.Sprintf("当前模型 %s 暂无可用账号：账号名单排除=%d，授权失效=%d，风控限制=%d，账号冷却=%d，模型冷却=%d，额度阻断=%d，等待探测=%d", model, policyBlocked, disabled, restricted, accountCooling, modelCooling, quotaBlocked, probeWaiting)
+	if creditBlocked > 0 {
+		msg += fmt.Sprintf("，快过期积分排除=%d", creditBlocked)
+	}
 	holdFlag := "none"
 	if site, holdUntil := restrictedHoldSnapshot(); site != "" && holdUntil.After(time.Now()) {
 		msg += fmt.Sprintf("；站点 %s 因风控连坐熔断，停发至 %s", site, formatDisplayTime(holdUntil))

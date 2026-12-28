@@ -103,6 +103,10 @@
     "priceAnchor": null,
     "rules": []
   },
+  "credit": {
+    "onlyExpiring": false,
+    "expiringDays": 7
+  },
   "checkin": {
     "cn": {
       "enabled": true,

@@ -1630,6 +1630,7 @@ func pickProbeAccountForModel(site, model string) *Account {
 	accountMu.Lock()
 	defer accountMu.Unlock()
 	var unknownQuota *Account
+	now := time.Now()
 	for _, acc := range accounts {
 		if acc.Disabled || acc.Auth == nil || acc.Auth.Auth.AccessToken == "" {
 			continue
@@ -1637,7 +1638,13 @@ func pickProbeAccountForModel(site, model string) *Account {
 		if profileForEdition(acc.Auth.Edition).Key != site {
 			continue
 		}
-		if acc.RestrictedUntil.After(time.Now()) {
+		if acc.RestrictedUntil.After(now) {
+			continue
+		}
+		// 仅使用快过期积分：带余额探测会真实扣费，窗口内有临期账号时只用它；
+		// 企业不限量账号与「额度未知」账号（不扣费探测）不受限。
+		if creditProbeRestricted(site, now) && !acc.QuotaUnlimited && acc.QuotaKnown &&
+			!creditExpiringMemberLocked(acc, now) {
 			continue
 		}
 		if allowed, reason := modelAccountAllowed(model, acc, accounts); !allowed {

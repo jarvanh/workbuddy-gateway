@@ -123,6 +123,9 @@ func parseRuntimeConfig(data []byte) (runtimeFileConfig, error) {
 			return c, fmt.Errorf("proxy.preallocatePaths[%d] 必须是 workbuddy*.json 文件名", i)
 		}
 	}
+	if c.Credit.ExpiringDays <= 0 {
+		c.Credit.ExpiringDays = 7
+	}
 	return c, nil
 }
 
@@ -512,6 +515,8 @@ func applyRuntimeConfig(c runtimeFileConfig, hot bool, trace string) error {
 	setProbeSchedule(c.Probe.Schedule)
 	// v6 站点路由（价格驱动）。
 	setRouting(c.Routing)
+	// 仅使用快过期积分（默认关闭）。
+	setCreditPolicy(c.Credit)
 	// 事件告警（默认关闭）。
 	setNotify(c.Notify)
 	// 日志目录（fork 可配置，区别于上游写死的 logDir 常量）与数据目录。
