@@ -251,6 +251,7 @@ func handleWebUIClientEvent(w http.ResponseWriter, r *http.Request) {
 		"/admin/api/account-cancel": true,
 		"/admin/api/account-delete": true,
 		"/admin/api/restricted":     true,
+		"/admin/api/account-checkin": true,
 		"/admin/api/api-key-create": true,
 		"/admin/api/api-key-delete": true,
 		"/admin/api/api-key-reveal": true,
